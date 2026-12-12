@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -142,14 +143,7 @@ func (s *Server) mergedModels(w http.ResponseWriter, r *http.Request, st *state)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			p := st.providers[name]
-			data, ids, err := s.fetchModels(r.Context(), p, r.URL.RequestURI())
-			if err != nil {
-				s.log.Warn("models fetch failed", "provider", name, "err", err)
-				return
-			}
-			results[i] = data
-			st.router.SetDiscovered(name, ids)
+			results[i] = s.providerModels(r, st, st.providers[name])
 		}()
 	}
 	wg.Wait()
@@ -181,6 +175,32 @@ func (s *Server) mergedModels(w http.ResponseWriter, r *http.Request, st *state)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": merged, "has_more": false})
+}
+
+// providerModels returns p's model list for a client listing. Once a list has
+// been seen, the provider is asked only if a slot is free right now, and that
+// last list stands in when it is busy or fails: /model neither waits behind
+// long streams nor loses the provider's models.
+func (s *Server) providerModels(r *http.Request, st *state, p *provider) []json.RawMessage {
+	name := p.cfg.Name
+	cached := s.discovery.listing(name)
+	policy := slotBrief
+	if cached != nil {
+		policy = slotTry
+	}
+	data, ids, err := s.fetchModelsOn(withSlotPolicy(r.Context(), policy),
+		func() *lane { return s.laneFor(p, nil) }, p, r.URL.RequestURI())
+	switch {
+	case err == nil:
+		st.router.SetDiscovered(name, ids)
+		s.discovery.setListing(name, data)
+		return data
+	case cached != nil && errors.Is(err, errNoSlot):
+		s.log.Debug("models served from the last list: provider busy", "provider", name)
+	default:
+		s.log.Warn("models fetch failed", "provider", name, "err", err, "cached", len(cached))
+	}
+	return cached
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

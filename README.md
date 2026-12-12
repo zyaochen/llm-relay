@@ -70,6 +70,13 @@ A config reload keeps a provider's discovered models while its `base_url` is
 unchanged and its cached token while its `auth` is unchanged, so editing
 another setting neither drops models until the next poll nor re-runs `auth.cmd`.
 
+A client's `GET /v1/models` (what `/model` shows) asks every provider. Once a
+provider has returned a list, a later listing asks it only if it has a free
+slot, and shows its last list when it is busy or fails; that list is as old
+as the provider's last successful poll or listing. A provider that has not
+returned a list yet is waited for up to 5 s for a slot and left out if the
+listing fails.
+
 Each request's model (a `[1m]`-style suffix is ignored) gets an ordered
 candidate list, shown by `llm-relay routes`:
 1. providers of the first matching `routes` glob, in listed order
