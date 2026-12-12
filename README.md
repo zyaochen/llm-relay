@@ -76,6 +76,7 @@ an answer. Only the prompt cache is cold after a switch.
 | 402, or 429/403/400 mentioning quota/balance/credit | next provider; skip this one for `quota_cooldown` (30m) |
 | 429, 401 after token refresh, 403, 408, 5xx, network/TLS error | next provider; skip for `cooldown` (1m) |
 | 404 | next provider, no cooldown (stale model list) |
+| no credential (`auth.cmd` failed, `auth.env` empty) | next provider; this one is tried last for `cooldown`. Not resent and not held as an outage: with no provider left the client gets a retryable `503` carrying the helper's error |
 | other 4xx (bad request, too large) | returned to the client unchanged |
 | `event: error` overloaded/rate-limit mid-stream | passed through; provider cools so the client's retry lands elsewhere |
 
@@ -227,6 +228,7 @@ never leave it.
 | `no provider serves model` | `llm-relay routes`; add a `routes` entry or `default_provider` |
 | stuck on the backup gateway | `llm-relay routes` shows `[cooling …]`; `llm-relay reset` |
 | 401 from a gateway | credential command output: run the `auth.cmd` by hand |
+| `503 … (credential)` | the relay could not get that provider's token: the message and `grep "credential unavailable"` in the log carry the helper's stderr; log in again or fix `auth` |
 | config edit ignored | `grep "reload rejected"` in the log |
 | upgrading the binary | `go build -trimpath -o ~/.local/bin/llm-relay . && llm-relay restart` — waits up to 2 min for a moment with no request in flight, else gives up; `-force` restarts anyway, draining in-flight streams up to 90 s while new connections wait (clients retry) |
 

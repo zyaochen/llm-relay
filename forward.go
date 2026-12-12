@@ -52,38 +52,39 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, st *state) {
 	// since nothing has reached the client yet.
 	var held time.Time
 	for n := 0; ; n++ {
-		resp, name, trail, answered := s.pass(r, st, reqModel, model, candidates, body)
+		out := s.pass(r, st, reqModel, model, candidates, body)
 		if r.Context().Err() != nil {
-			if resp != nil {
-				resp.Body.Close()
+			if out.resp != nil {
+				out.resp.Body.Close()
 			}
 			return // client went away
 		}
-		if resp != nil {
+		if out.resp != nil {
 			if !held.IsZero() {
 				s.log.Info("network outage: request recovered", "model", reqModel,
 					"held", time.Since(held).Round(time.Second))
 			}
-			s.relay(w, r, resp, st, name, reqModel, trail, start)
+			s.relay(w, r, out.resp, st, out.name, reqModel, out.trail, start)
 			return
 		}
-		wait := *st.cfg.Network.OutageWait
-		if answered {
-			wait = 0 // a gateway did answer, so the network is up: no outage to wait out
-		}
-		if !answered {
+		// Only a provider that could not be reached at all, with none answering,
+		// looks like the network being down. A gateway that answered or a
+		// credential that could not be obtained is nothing to wait out.
+		wait := time.Duration(0)
+		if out.offline && !out.answered {
+			wait = *st.cfg.Network.OutageWait
 			s.outageSince.CompareAndSwap(0, time.Now().UnixNano())
 		}
 		if held.IsZero() {
 			held = time.Now()
 			if wait > 0 {
 				s.log.Warn("network outage: holding request", "model", reqModel, "max", wait,
-					"tried", strings.Join(trail, " > "))
+					"tried", strings.Join(out.trail, " > "))
 			}
 		}
 		left := wait - time.Since(held)
 		if left <= 0 {
-			writeRetryable(w, "relay: every provider unreachable for "+model+": "+strings.Join(trail, " > "))
+			writeRetryable(w, out.unansweredMessage(model))
 			return
 		}
 		select {
@@ -123,11 +124,28 @@ var outageBackoff = func(n int) time.Duration {
 	return min(time.Second<<min(n, 4), 10*time.Second)
 }
 
-// pass tries each candidate once, failing over on retryable answers. It
-// returns the response to relay (possibly a final error answer), or nil when
-// none is left; answered reports whether any provider gave an HTTP response.
+// outcome is what one pass over the candidates came to.
+type outcome struct {
+	resp     *http.Response // the answer to relay (possibly a final error answer); nil when none is left
+	name     string         // the provider that gave resp
+	trail    []string       // providers that failed before it, each with its reason
+	answered bool           // some provider gave an HTTP response
+	offline  bool           // some provider could not be reached at all
+	credErr  error          // some provider's credential could not be obtained
+}
+
+// unansweredMessage tells the client why no provider answered.
+func (o outcome) unansweredMessage(model string) string {
+	msg := "relay: every provider unreachable for " + model + ": " + strings.Join(o.trail, " > ")
+	if o.credErr != nil {
+		msg += " (" + o.credErr.Error() + ")"
+	}
+	return msg
+}
+
+// pass tries each candidate once, failing over on retryable answers.
 func (s *Server) pass(r *http.Request, st *state, reqModel, model string, candidates []string,
-	body []byte) (resp *http.Response, name string, trail []string, answered bool) {
+	body []byte) (out outcome) {
 	order := s.health.Order(model, candidates)
 	for i, name := range order {
 		last := i == len(order)-1
@@ -135,17 +153,28 @@ func (s *Server) pass(r *http.Request, st *state, reqModel, model string, candid
 		if err == nil {
 			resp, err = s.waitOutConcurrency(r, st, name, body, resp)
 		}
-		if err != nil {
-			if r.Context().Err() != nil {
-				return nil, "", trail, answered
-			}
+		var cerr credentialError
+		switch {
+		case err == nil:
+		case r.Context().Err() != nil:
+			return out
+		case errors.As(err, &cerr):
+			// The cooldown only moves this provider behind the others, so its
+			// failing helper is not run again for every request meanwhile.
+			s.health.Mark(name, model, st.cfg.Failover.Cooldown, "credential: "+err.Error())
+			out.trail = append(out.trail, name+"(credential)")
+			out.credErr = fmt.Errorf("provider %s: %w", name, err)
+			s.log.Warn("credential unavailable", "model", reqModel, "provider", name, "err", err, "last", last)
+			continue
+		default:
 			s.health.Mark(name, model, st.cfg.Failover.Cooldown, "network: "+err.Error())
-			trail = append(trail, name+"(network)")
+			out.trail = append(out.trail, name+"(network)")
+			out.offline = true
 			s.log.Warn("upstream unreachable", "model", reqModel, "provider", name, "err", err, "last", last)
 			continue
 		}
 
-		answered = true
+		out.answered = true
 		kind := failNone
 		if resp.StatusCode >= 400 {
 			if peek, perr := peekBody(resp); perr != nil {
@@ -159,7 +188,7 @@ func (s *Server) pass(r *http.Request, st *state, reqModel, model string, candid
 			s.health.OK(name, model)
 		case kind != failNone:
 			s.cool(st, name, model, kind, resp)
-			trail = append(trail, fmt.Sprintf("%s(%d %s)", name, resp.StatusCode, kind))
+			out.trail = append(out.trail, fmt.Sprintf("%s(%d %s)", name, resp.StatusCode, kind))
 			if !last {
 				s.log.Warn("failover", "model", reqModel, "from", name, "to", order[i+1],
 					"status", resp.StatusCode, "reason", kind)
@@ -167,9 +196,10 @@ func (s *Server) pass(r *http.Request, st *state, reqModel, model string, candid
 				continue
 			}
 		}
-		return resp, name, trail, answered
+		out.resp, out.name = resp, name
+		return out
 	}
-	return nil, "", trail, answered
+	return out
 }
 
 // concurrencyRetryFor bounds resending on a concurrency 429; concurrencyBackoff
@@ -244,7 +274,8 @@ func (s *Server) attemptRetrying(r *http.Request, st *state, p *provider, body [
 	l := s.laneFor(p, nil)
 	for n := 0; ; n++ {
 		resp, err := s.attempt(r, l, p, body)
-		if err == nil || n >= retries || r.Context().Err() != nil {
+		var cerr credentialError
+		if err == nil || n >= retries || r.Context().Err() != nil || errors.As(err, &cerr) {
 			return resp, err
 		}
 		failed := l
@@ -414,7 +445,7 @@ func (s *Server) logRelayEnd(r *http.Request, err error, messages bool, attrs []
 func (s *Server) send(ctx context.Context, l *lane, p *provider, method, uri string, h http.Header, body []byte, refresh bool) (*http.Response, error) {
 	token, err := p.cred.Get(ctx, refresh)
 	if err != nil {
-		return nil, err
+		return nil, credentialError{err}
 	}
 	s.activity.touch(laneKey(p.cfg.Name, l.id))
 	var rd io.Reader
@@ -461,6 +492,13 @@ func (s *Server) send(ctx context.Context, l *lane, p *provider, method, uri str
 // clientWriteError marks a failure writing to the client, as opposed to
 // reading from the upstream.
 type clientWriteError struct{ error }
+
+// credentialError marks a failure to obtain a provider's credential (an
+// expired login, a failing helper), as opposed to reaching the provider.
+// Resending or waiting out a network outage does not cure it.
+type credentialError struct{ error }
+
+func (e credentialError) Unwrap() error { return e.error }
 
 // stream copies the upstream body, flushing every read so SSE events are not
 // held back in buffers.
