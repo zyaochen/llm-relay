@@ -255,3 +255,161 @@ func bump(t *testing.T, p string) {
 		t.Fatal(err)
 	}
 }
+
+// A reload must not forget what the relay learned while running: discovered
+// models keep routing until the next poll succeeds, and an unchanged auth keeps
+// its cached token instead of running the helper again.
+func TestReloadKeepsDiscoveredModelsAndCredentials(t *testing.T) {
+	var modelsDown atomic.Bool
+	upstream := func() *httptest.Server {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path != "/v1/models":
+				fmt.Fprint(w, "ok")
+			case modelsDown.Load():
+				w.WriteHeader(http.StatusServiceUnavailable)
+			default:
+				fmt.Fprint(w, `{"data":[{"id":"found"}]}`)
+			}
+		}))
+		t.Cleanup(up.Close)
+		return up
+	}
+	up, moved := upstream(), upstream()
+
+	var tokenRuns atomic.Int32
+	orig := commandRunner
+	commandRunner = func(context.Context, []string) (string, error) {
+		tokenRuns.Add(1)
+		return "tok", nil
+	}
+	t.Cleanup(func() { commandRunner = orig })
+
+	config := func(baseURL, helper string, retries int) string {
+		return fmt.Sprintf("providers: [{name: a, base_url: %s, auth: {cmd: [%s]}}]\nnetwork: {retries: %d, keep_warm: 0s}\n",
+			baseURL, helper, retries)
+	}
+	path := writeConfig(t, config(up.URL, "login", 0))
+	srv, err := NewServer(path, slogDiscard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := httptest.NewServer(srv)
+	defer relay.Close()
+	srv.discover(srv.st.Load(), true)
+	ask := func() int {
+		status, _ := postBody(t, relay.URL+"/v1/messages", []byte(`{"model":"found"}`))
+		return status
+	}
+	reload := func(body string) {
+		t.Helper()
+		before := srv.st.Load()
+		writeFile(t, path, body)
+		bump(t, path)
+		srv.reloadIfChanged()
+		if srv.st.Load() == before {
+			t.Fatal("config was not reloaded")
+		}
+	}
+	if status := ask(); status != 200 || tokenRuns.Load() != 1 {
+		t.Fatalf("before the reload: status %d, token helper ran %d times", status, tokenRuns.Load())
+	}
+
+	modelsDown.Store(true) // the poll a reload starts cannot refill the list
+	reload(config(up.URL, "login", 1))
+	if status := ask(); status != 200 {
+		t.Errorf("a reload dropped the discovered models: status %d", status)
+	}
+	if got := tokenRuns.Load(); got != 1 {
+		t.Errorf("a reload with unchanged auth ran the token helper again (%d runs)", got)
+	}
+
+	reload(config(up.URL, "login-again", 1))
+	if status := ask(); status != 200 || tokenRuns.Load() != 2 {
+		t.Errorf("changed auth must get a new credential: status %d, %d helper runs", status, tokenRuns.Load())
+	}
+
+	reload(config(moved.URL, "login-again", 1))
+	if status := ask(); status != http.StatusBadRequest {
+		t.Errorf("a provider that moved must not keep the old endpoint's models: status %d", status)
+	}
+}
+
+// Once a provider's list has been seen, /v1/models answers from it while the
+// provider fails or has no free slot, instead of dropping its models or
+// waiting for a slot.
+func TestModelsListingFallsBackToTheLastList(t *testing.T) {
+	var modelsDown atomic.Bool
+	var listings atomic.Int32
+	streaming, release := make(chan struct{}), make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			listings.Add(1)
+			if modelsDown.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			fmt.Fprint(w, `{"data":[{"id":"found","display_name":"Found"}]}`)
+			return
+		}
+		fmt.Fprint(w, "event: message_start\n\n")
+		w.(http.Flusher).Flush()
+		close(streaming)
+		<-release
+	}))
+	defer up.Close()
+	defer close(release)
+	relay, logs := loggedRelay(t, fmt.Sprintf(
+		"providers: [{name: a, base_url: %s, auth: {env: RELAY_TOKEN}, discover: false, models: [m], max_concurrent: 1}]\n"+
+			"network: {retries: 0, keep_warm: 0s, outage_wait: 0s}\n", up.URL))
+	list := func() string {
+		t.Helper()
+		resp, err := http.Get(relay.URL + "/v1/models?limit=1000")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var got struct {
+			Data []struct {
+				ID          string `json:"id"`
+				DisplayName string `json:"display_name"`
+			} `json:"data"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, m := range got.Data {
+			ids = append(ids, m.ID+"/"+m.DisplayName)
+		}
+		return strings.Join(ids, ",")
+	}
+	const want = "found/Found,m/"
+
+	if got := list(); got != want {
+		t.Fatalf("live listing = %s, want %s", got, want)
+	}
+
+	modelsDown.Store(true)
+	if got := list(); got != want {
+		t.Errorf("listing while the provider fails = %s, want the last list %s", got, want)
+	}
+	if failed := logLines(t, logs, "models fetch failed"); len(failed) != 1 || failed[0]["cached"] != "1" {
+		t.Errorf("want one warning naming the cached list, got %v", failed)
+	}
+
+	resp, err := http.Post(relay.URL+"/v1/messages", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	<-streaming // the only slot is now held by a stream
+	asked, start := listings.Load(), time.Now()
+	if got := list(); got != want {
+		t.Errorf("listing while the provider is busy = %s, want the last list %s", got, want)
+	}
+	if took := time.Since(start); took > slotBriefWait/2 || listings.Load() != asked {
+		t.Errorf("a busy provider with a known list must not be waited for: took %v, asked upstream %d times",
+			took, listings.Load()-asked)
+	}
+}

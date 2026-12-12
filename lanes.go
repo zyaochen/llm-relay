@@ -139,6 +139,9 @@ func (s *Server) laneSummary(st *state) map[string][]LaneStatus {
 	return out
 }
 
+// lanePicker chooses the lane for a request at the moment it is sent.
+type lanePicker func() *lane
+
 func (s *Server) laneFor(p *provider, avoid *lane) *lane {
 	n := s.st.Load().cfg.Network.Connections
 	return pickLane(s.lanes.get(p.cfg.Name, n), avoid, time.Now())

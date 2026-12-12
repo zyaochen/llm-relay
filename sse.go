@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -82,7 +84,13 @@ func relayMessagesSSE(w http.ResponseWriter, body io.Reader, onErrorEvent func()
 					return nil
 				}
 			case "error":
-				onErrorEvent()
+				data := sseData(ev)
+				if len(data) == 0 || streamErrRe.Match(data) {
+					onErrorEvent()
+				}
+				if snippet := condenseErrorText(data); snippet != "" {
+					return fmt.Errorf("%w: %s", errStreamErrorEvt, snippet)
+				}
 				return errStreamErrorEvt
 			default:
 				if err := write(ev); err != nil {
@@ -115,7 +123,7 @@ func eventEnd(b []byte) int {
 }
 
 // sseEventName reads the `event:` field, falling back to the JSON "type" of the
-// data for streams that omit event names.
+// data for streams that omit event names (tolerating arbitrary JSON whitespace).
 func sseEventName(ev []byte) string {
 	for _, line := range strings.Split(string(ev), "\n") {
 		line = strings.TrimRight(line, "\r")
@@ -123,11 +131,11 @@ func sseEventName(ev []byte) string {
 			return strings.TrimSpace(name)
 		}
 	}
-	if i := bytes.Index(ev, []byte(`"type":"`)); i >= 0 {
-		rest := ev[i+len(`"type":"`):]
-		if j := bytes.IndexByte(rest, '"'); j >= 0 {
-			return string(rest[:j])
-		}
+	var head struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(sseData(ev), &head) == nil {
+		return head.Type
 	}
 	return ""
 }

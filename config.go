@@ -31,10 +31,13 @@ type Config struct {
 }
 
 // FailoverConfig sets how long a provider is skipped for a model after it
-// fails. An upstream Retry-After wins when it is longer.
+// fails, and how long the relay waits out a rate-limit 429 when no other
+// provider can serve the model. An upstream Retry-After wins for cooldown when
+// it is longer.
 type FailoverConfig struct {
-	Cooldown      time.Duration `yaml:"cooldown"`
-	QuotaCooldown time.Duration `yaml:"quota_cooldown"`
+	Cooldown      time.Duration  `yaml:"cooldown"`
+	QuotaCooldown time.Duration  `yaml:"quota_cooldown"`
+	RateLimitWait *time.Duration `yaml:"rate_limit_wait"` // 0 disables waiting on 429
 }
 
 // NetworkConfig tunes how upstream connections are made and kept. Pointer
@@ -58,6 +61,7 @@ type NetworkConfig struct {
 const (
 	defaultCooldown       = time.Minute
 	defaultQuotaCooldown  = 30 * time.Minute
+	defaultRateLimitWait  = 90 * time.Second
 	defaultHedgeAfter     = 2 * time.Second
 	defaultMaxParallel    = 3
 	defaultConnectTimeout = 15 * time.Second
@@ -222,6 +226,16 @@ func (c *Config) normalize() error {
 	}
 	if f.QuotaCooldown == 0 {
 		f.QuotaCooldown = defaultQuotaCooldown
+	}
+	if f.RateLimitWait == nil {
+		w := defaultRateLimitWait
+		f.RateLimitWait = &w
+	}
+	if *f.RateLimitWait < 0 {
+		return errors.New("failover: rate_limit_wait must not be negative")
+	}
+	if *f.RateLimitWait > 8*time.Minute {
+		return errors.New("failover: rate_limit_wait must stay under Claude Code's 10-minute API timeout (max 8m)")
 	}
 	if err := c.Network.normalize(); err != nil {
 		return err

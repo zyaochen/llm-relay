@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -30,6 +31,9 @@ type discoveryState struct {
 	next     time.Time
 	failures int
 	models   string // sorted ids, so only changes are logged
+	// listing is the last model list the provider returned, to a poll or to
+	// a client; /v1/models serves it when the provider cannot be asked.
+	listing []json.RawMessage
 }
 
 type discoveries struct {
@@ -47,6 +51,20 @@ func (d *discoveries) get(provider string) *discoveryState {
 		d.m[provider] = &discoveryState{}
 	}
 	return d.m[provider]
+}
+
+func (d *discoveries) listing(provider string) []json.RawMessage {
+	ds := d.get(provider)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return ds.listing
+}
+
+func (d *discoveries) setListing(provider string, listing []json.RawMessage) {
+	ds := d.get(provider)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ds.listing = listing
 }
 
 // discover polls every provider that is due (all of them when force is set,
@@ -77,7 +95,7 @@ func (s *Server) discover(st *state, force bool) {
 func (s *Server) discoverOne(st *state, p *provider, ds *discoveryState) {
 	ctx, cancel := context.WithTimeout(context.Background(), discoveryTimeout)
 	defer cancel()
-	_, ids, err := s.fetchModels(ctx, p, "/v1/models")
+	listing, ids, err := s.fetchModels(ctx, p, "/v1/models")
 	s.discovery.mu.Lock()
 	defer s.discovery.mu.Unlock()
 	name := p.cfg.Name
@@ -97,6 +115,7 @@ func (s *Server) discoverOne(st *state, p *provider, ds *discoveryState) {
 		}
 	default:
 		st.router.SetDiscovered(name, ids)
+		ds.listing = listing
 		if ds.failures > 0 {
 			s.log.Info("model discovery recovered", "provider", name, "failures", ds.failures)
 		}
@@ -108,4 +127,47 @@ func (s *Server) discoverOne(st *state, p *provider, ds *discoveryState) {
 		ds.failures = 0
 		ds.next = time.Now().Add(discoveryInterval)
 	}
+}
+
+// countTokensCacheTTL is how long a provider that returned 404 for
+// /messages/count_tokens is answered locally without taking a slot or hitting
+// the network; a var for tests.
+var countTokensCacheTTL = discoveryInterval
+
+type countTokensCache struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}
+
+func (c *countTokensCache) unsupported(provider string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	exp, ok := c.until[provider]
+	if !ok {
+		return false
+	}
+	if time.Now().Before(exp) {
+		return true
+	}
+	delete(c.until, provider)
+	return false
+}
+
+func (c *countTokensCache) mark(provider string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.until == nil {
+		c.until = make(map[string]time.Time)
+	}
+	c.until[provider] = time.Now().Add(countTokensCacheTTL)
+}
+
+func (c *countTokensCache) reset(provider string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if provider == "" {
+		clear(c.until)
+		return
+	}
+	delete(c.until, provider)
 }

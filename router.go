@@ -96,6 +96,13 @@ func (r *Router) SetDiscovered(provider string, ids []string) {
 	r.rebuildLocked()
 }
 
+// Discovered returns the model list last learned from one provider.
+func (r *Router) Discovered(provider string) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.discovered[provider]
+}
+
 // Table returns every known model with its candidate providers, best first.
 func (r *Router) Table() map[string][]string {
 	r.mu.RLock()
