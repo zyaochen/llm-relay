@@ -106,10 +106,14 @@ type statsAgg struct {
 	providers   map[string]*providerStats
 	outages     int
 	malformed   int
+	// requests the relay answered itself, by status ("not proxied" lines)
+	notProxied map[int]int
+	// count_tokens calls: a different, cheap endpoint, kept out of the model table
+	countTokens, countTokensFailed int
 }
 
 func newStatsAgg() *statsAgg {
-	return &statsAgg{models: map[string]*modelStats{}, providers: map[string]*providerStats{}}
+	return &statsAgg{models: map[string]*modelStats{}, providers: map[string]*providerStats{}, notProxied: map[int]int{}}
 }
 
 func (a *statsAgg) model(m string) *modelStats {
@@ -174,6 +178,8 @@ func (a *statsAgg) add(kv map[string]string) {
 		}
 	case msg == "gave up waiting for a provider slot":
 		a.model(kv["model"]).gaveUp++
+	case msg == "not proxied":
+		a.addNotProxied(kv)
 	case msg == "failover":
 		a.provider(kv["from"]).failovers++
 	case msg == "connection error; retrying same provider":
@@ -209,12 +215,33 @@ func (a *statsAgg) addTokens(kv map[string]string) {
 	m.cacheWrite += n("cache_write")
 }
 
+// addNotProxied counts an answer the relay gave itself. A 5xx is a model
+// request that no provider answered, so it also fails for its model; a 4xx
+// (wrong key, unknown model) says nothing about any model.
+func (a *statsAgg) addNotProxied(kv map[string]string) {
+	status, err := strconv.Atoi(kv["status"])
+	if err != nil {
+		return
+	}
+	a.notProxied[status]++
+	if status >= 500 && kv["model"] != "" {
+		a.model(kv["model"]).failed++
+	}
+}
+
 func (a *statsAgg) addProxied(kv map[string]string) {
 	status, err := strconv.Atoi(kv["status"])
 	if err != nil {
 		return
 	}
 	a.provider(kv["provider"]).status[status]++
+	if strings.HasSuffix(kv["path"], "/count_tokens") {
+		a.countTokens++
+		if status >= 400 {
+			a.countTokensFailed++
+		}
+		return
+	}
 	m := a.model(kv["model"])
 	if status >= 400 {
 		m.failed++
@@ -252,6 +279,7 @@ func (a *statsAgg) render(w io.Writer, since time.Duration) error {
 	if err := a.renderModels(w); err != nil {
 		return err
 	}
+	a.renderUncounted(w)
 	fmt.Fprintln(w)
 	if err := a.renderTokens(w); err != nil {
 		return err
@@ -284,6 +312,26 @@ func (a *statsAgg) renderModels(w io.Writer) error {
 			time.Duration(sum(m.waits)*float64(time.Second)).Round(time.Second), m.gaveUp)
 	}
 	return tw.Flush()
+}
+
+// renderUncounted lists what the model table leaves out.
+func (a *statsAgg) renderUncounted(w io.Writer) {
+	if a.countTokens > 0 {
+		fmt.Fprintf(w, "count_tokens calls (not in the table above): %d, failed: %d\n", a.countTokens, a.countTokensFailed)
+	}
+	if len(a.notProxied) == 0 {
+		return
+	}
+	statuses := make([]int, 0, len(a.notProxied))
+	for s := range a.notProxied {
+		statuses = append(statuses, s)
+	}
+	sort.Ints(statuses)
+	parts := make([]string, len(statuses))
+	for i, s := range statuses {
+		parts[i] = fmt.Sprintf("%d x%d", s, a.notProxied[s])
+	}
+	fmt.Fprintf(w, "answered by the relay itself (grep \"not proxied\"): %s\n", strings.Join(parts, ", "))
 }
 
 // renderTokens shows token usage per model. Cache hit is the share of prompt

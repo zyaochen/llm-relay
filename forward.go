@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -39,7 +40,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, st *state) {
 	start := time.Now()
 	s.active.Add(1)
 	defer s.active.Add(-1)
-	body, reqModel, candidates, ok := readModelRequest(w, r, st)
+	body, reqModel, candidates, ok := s.readModelRequest(w, r, st)
 	if !ok {
 		return
 	}
@@ -64,7 +65,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, st *state) {
 				s.log.Info("network outage: request recovered", "model", reqModel,
 					"held", time.Since(held).Round(time.Second))
 			}
-			s.relay(w, r, out.resp, st, out.name, reqModel, out.trail, start)
+			s.relay(w, r, st, out, reqModel, start)
 			return
 		}
 		// Only a provider that could not be reached at all, with none answering,
@@ -84,7 +85,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, st *state) {
 		}
 		left := wait - time.Since(held)
 		if left <= 0 {
-			writeRetryable(w, out.unansweredMessage(model))
+			msg := out.unansweredMessage(model)
+			s.notProxied(r, http.StatusServiceUnavailable, msg, "model", reqModel)
+			writeRetryable(w, "relay: "+msg)
 			return
 		}
 		select {
@@ -97,22 +100,24 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, st *state) {
 
 // readModelRequest reads the body and finds the providers for its model,
 // answering the client itself (ok false) when either fails.
-func readModelRequest(w http.ResponseWriter, r *http.Request, st *state) (body []byte, model string,
+func (s *Server) readModelRequest(w http.ResponseWriter, r *http.Request, st *state) (body []byte, model string,
 	candidates []string, ok bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
 	if err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, "relay: read body: "+err.Error())
+		s.refuse(w, r, http.StatusRequestEntityTooLarge, "read body: "+err.Error())
 		return nil, "", nil, false
 	}
 	var req struct {
 		Model string `json:"model"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "relay: body is not JSON")
+		s.refuse(w, r, http.StatusBadRequest, "body is not JSON")
 		return nil, "", nil, false
 	}
 	candidates, err = st.router.Candidates(req.Model)
 	if err != nil {
+		// The client is told every known model; the log only needs the one asked for.
+		s.notProxied(r, http.StatusBadRequest, "no provider for the model", "model", req.Model)
 		writeError(w, http.StatusBadRequest, "relay: "+err.Error())
 		return nil, "", nil, false
 	}
@@ -132,11 +137,12 @@ type outcome struct {
 	answered bool           // some provider gave an HTTP response
 	offline  bool           // some provider could not be reached at all
 	credErr  error          // some provider's credential could not be obtained
+	errBody  string         // what an error answer in resp says, condensed for the log
 }
 
-// unansweredMessage tells the client why no provider answered.
+// unansweredMessage says why no provider answered.
 func (o outcome) unansweredMessage(model string) string {
-	msg := "relay: every provider unreachable for " + model + ": " + strings.Join(o.trail, " > ")
+	msg := "every provider unreachable for " + model + ": " + strings.Join(o.trail, " > ")
 	if o.credErr != nil {
 		msg += " (" + o.credErr.Error() + ")"
 	}
@@ -176,11 +182,13 @@ func (s *Server) pass(r *http.Request, st *state, reqModel, model string, candid
 
 		out.answered = true
 		kind := failNone
+		var said string
 		if resp.StatusCode >= 400 {
 			if peek, perr := peekBody(resp); perr != nil {
 				kind = failTransient // body unreadable: treat like a dropped connection
 			} else {
 				kind = classify(resp.StatusCode, peek)
+				said = errorSnippet(resp, peek)
 			}
 		}
 		switch {
@@ -191,12 +199,12 @@ func (s *Server) pass(r *http.Request, st *state, reqModel, model string, candid
 			out.trail = append(out.trail, fmt.Sprintf("%s(%d %s)", name, resp.StatusCode, kind))
 			if !last {
 				s.log.Warn("failover", "model", reqModel, "from", name, "to", order[i+1],
-					"status", resp.StatusCode, "reason", kind)
+					"status", resp.StatusCode, "reason", kind, "error", said)
 				resp.Body.Close()
 				continue
 			}
 		}
-		out.resp, out.name = resp, name
+		out.resp, out.name, out.errBody = resp, name, said
 		return out
 	}
 	return out
@@ -243,6 +251,32 @@ func (s *Server) waitOutConcurrency(r *http.Request, st *state, name string, bod
 type readCloser struct {
 	io.Reader
 	io.Closer
+}
+
+const errorSnippetLen = 300
+
+// secretLike matches what could be a credential echoed back in an error body:
+// a bearer token, an sk- style API key, a JWT, or any long opaque string.
+var secretLike = regexp.MustCompile(`(?i)(bearer\s+|sk-|eyJ)[A-Za-z0-9._~+/=-]{8,}|[A-Za-z0-9_+/=-]{32,}`)
+
+// errorSnippet condenses an upstream error body for the log: one line, capped
+// at errorSnippetLen bytes, anything shaped like a credential masked. Without
+// it a 4xx/5xx is logged as a bare status, and why the gateway refused is
+// gone once the client has dropped the response. Compressed bodies are skipped.
+func errorSnippet(resp *http.Response, peek []byte) string {
+	if resp.Header.Get("Content-Encoding") != "" {
+		return ""
+	}
+	s := strings.Join(strings.Fields(strings.ToValidUTF8(string(peek), "?")), " ")
+	s = secretLike.ReplaceAllString(s, "${1}***")
+	if len(s) <= errorSnippetLen {
+		return s
+	}
+	cut := errorSnippetLen
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 func (s *Server) cool(st *state, provider, model string, kind failKind, resp *http.Response) {
@@ -355,8 +389,8 @@ func (s *Server) sendRefreshing(r *http.Request, pick lanePicker, p *provider, b
 }
 
 // relay streams the committed response to the client.
-func (s *Server) relay(w http.ResponseWriter, r *http.Request, resp *http.Response, st *state,
-	name, model string, trail []string, start time.Time) {
+func (s *Server) relay(w http.ResponseWriter, r *http.Request, st *state, out outcome, model string, start time.Time) {
+	resp, name, trail := out.resp, out.name, out.trail
 	defer resp.Body.Close()
 	messages := isMessagesStream(r, resp)
 	writeRelayHeaders(w, resp, name, trail, messages)
@@ -374,6 +408,9 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, resp *http.Respon
 		"status", resp.StatusCode}
 	if len(trail) > 0 {
 		attrs = append(attrs, "failover", strings.Join(trail, " > "))
+	}
+	if out.errBody != "" {
+		attrs = append(attrs, "error", out.errBody)
 	}
 	var err error
 	var u tokenUsage

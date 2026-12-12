@@ -22,7 +22,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !st.authorized(r) {
-		writeError(w, http.StatusUnauthorized, "relay: missing or wrong client key")
+		s.refuse(w, r, http.StatusUnauthorized, "missing or wrong client key")
 		return
 	}
 	switch {
@@ -37,6 +37,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cleared": n})
 	case r.Method == http.MethodPost && r.URL.Path == "/relay/reload":
 		if err := s.Reload(); err != nil {
+			s.log.Error("reload rejected; keeping running config", "err", err)
 			writeError(w, http.StatusBadRequest, "relay: reload rejected: "+err.Error())
 			return
 		}
@@ -46,8 +47,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost:
 		s.proxy(w, r, st)
 	default:
-		writeError(w, http.StatusNotFound, fmt.Sprintf("relay: unsupported %s %s", r.Method, r.URL.Path))
+		s.refuse(w, r, http.StatusNotFound, fmt.Sprintf("unsupported %s %s", r.Method, r.URL.Path))
 	}
+}
+
+// notProxied logs a request the relay answered itself. No provider answered
+// it, so there is no "proxied" line; without this one a client's 4xx or 503
+// could not be found in the log at all. What the client sent as its key is
+// never logged.
+func (s *Server) notProxied(r *http.Request, status int, reason string, attrs ...any) {
+	s.log.Warn("not proxied", append([]any{"method", r.Method, "path", r.URL.Path, "status", status,
+		"reason", reason}, attrs...)...)
+}
+
+// refuse turns a request down with the given reason, and logs it.
+func (s *Server) refuse(w http.ResponseWriter, r *http.Request, status int, reason string) {
+	s.notProxied(r, status, reason)
+	writeError(w, status, "relay: "+reason)
 }
 
 func (st *state) authorized(r *http.Request) bool {

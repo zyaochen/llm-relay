@@ -26,6 +26,15 @@ Logs: `~/Library/Logs/llm-relay.log` on macOS,
 never tokens. The relay rotates it at 20 MB and keeps 3 old files; crashes
 land in `llm-relay.stderr.log` next to it.
 
+A request ends as `proxied` (a provider answered) or `not proxied` (the relay
+answered itself: wrong client key, unknown model, no provider reachable; with
+`status` and `reason`). Request and response bodies are not logged, with one
+exception: for an upstream answer with status 400 or above, the first 300
+bytes of its body go into the `error` field of the `proxied` / `failover`
+line, so the gateway's reason survives. Strings shaped like credentials
+(`Bearer …`, `sk-…`, JWTs, any 32+ character token) are masked by pattern;
+that is best effort, so treat the log as you would the gateway's error pages.
+
 `install-agent` waits (up to `-wait 2m`) for a moment with no request in
 flight before it reloads a running agent, because reloading cuts open streams;
 `-force` reinstalls anyway.
@@ -238,7 +247,8 @@ never leave it.
 | Symptom | Check |
 |---|---|
 | `relay not reachable` | macOS: `launchctl kickstart -k gui/$(id -u)/io.github.zyaochen.llm-relay`; Linux: `systemctl --user restart llm-relay`; if not installed, `llm-relay install-agent` |
-| slow or failing answers | `llm-relay stats [-since 24h]`: per-model latency (p50/p90) and slot waits, per-model tokens (input, cache write/read, output, prompt cache hit rate; Messages API only), per-provider 429/5xx/524, failovers, retries, mid-stream losses, and how many answers may have been billed twice |
+| slow or failing answers | `llm-relay stats [-since 24h]`: per-model latency (p50/p90) and slot waits, per-model tokens (input, cache write/read, output, prompt cache hit rate; Messages API only), per-provider 429/5xx/524, failovers, retries, mid-stream losses, and how many answers may have been billed twice. `count_tokens` calls and answers the relay gave itself are listed under the model table, not in it |
+| a 4xx/5xx with no obvious cause | `grep 'status=4\|status=5' <log>`: the `error` field holds what the gateway said; `grep "not proxied"` shows requests the relay turned down itself |
 | `no provider serves model` | `llm-relay routes`; add a `routes` entry or `default_provider` |
 | stuck on the backup gateway | `llm-relay routes` shows `[cooling …]`; `llm-relay reset` |
 | 401 from a gateway | credential command output: run the `auth.cmd` by hand |
