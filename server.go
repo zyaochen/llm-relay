@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,7 +97,9 @@ func NewServer(configPath string, log *slog.Logger) (*Server, error) {
 	return s, nil
 }
 
-func buildState(cfg *Config) (*state, error) {
+// buildState derives the state for cfg; old is the state it replaces, nil at
+// startup.
+func buildState(cfg *Config, old *state) (*state, error) {
 	st := &state{cfg: cfg, providers: make(map[string]*provider), router: NewRouter(cfg)}
 	for _, p := range cfg.Providers {
 		st.providers[p.Name] = &provider{cfg: p, cred: NewCredential(p.Auth)}
@@ -111,7 +114,30 @@ func buildState(cfg *Config) (*state, error) {
 			return nil, fmt.Errorf("client key file %s is empty", cfg.ClientKeyFile)
 		}
 	}
+	st.inherit(old)
 	return st, nil
+}
+
+// inherit carries over what the replaced state learned while running, so a
+// reload does not forget it until the next poll or login: the cached credential
+// of a provider whose auth is unchanged, and the discovered model list of one
+// whose endpoint is unchanged.
+func (st *state) inherit(old *state) {
+	if old == nil {
+		return
+	}
+	for name, p := range st.providers {
+		was := old.providers[name]
+		if was == nil {
+			continue
+		}
+		if reflect.DeepEqual(was.cfg.Auth, p.cfg.Auth) {
+			p.cred = was.cred
+		}
+		if was.cfg.BaseURL == p.cfg.BaseURL && p.cfg.discoverEnabled() {
+			st.router.SetDiscovered(name, old.router.Discovered(name))
+		}
+	}
 }
 
 // Reload re-reads the config. On any error the running state is kept.
@@ -126,11 +152,12 @@ func (s *Server) Reload() error {
 	if err != nil {
 		return err
 	}
-	st, err := buildState(cfg)
+	old := s.st.Load()
+	st, err := buildState(cfg, old)
 	if err != nil {
 		return err
 	}
-	if old := s.st.Load(); old != nil && old.cfg.Listen != cfg.Listen {
+	if old != nil && old.cfg.Listen != cfg.Listen {
 		s.log.Warn("listen address changes need a restart", "running", old.cfg.Listen, "configured", cfg.Listen)
 	}
 	s.modTime = info.ModTime()

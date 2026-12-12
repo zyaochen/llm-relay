@@ -255,3 +255,82 @@ func bump(t *testing.T, p string) {
 		t.Fatal(err)
 	}
 }
+
+// A reload must not forget what the relay learned while running: discovered
+// models keep routing until the next poll succeeds, and an unchanged auth keeps
+// its cached token instead of running the helper again.
+func TestReloadKeepsDiscoveredModelsAndCredentials(t *testing.T) {
+	var modelsDown atomic.Bool
+	upstream := func() *httptest.Server {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path != "/v1/models":
+				fmt.Fprint(w, "ok")
+			case modelsDown.Load():
+				w.WriteHeader(http.StatusServiceUnavailable)
+			default:
+				fmt.Fprint(w, `{"data":[{"id":"found"}]}`)
+			}
+		}))
+		t.Cleanup(up.Close)
+		return up
+	}
+	up, moved := upstream(), upstream()
+
+	var tokenRuns atomic.Int32
+	orig := commandRunner
+	commandRunner = func(context.Context, []string) (string, error) {
+		tokenRuns.Add(1)
+		return "tok", nil
+	}
+	t.Cleanup(func() { commandRunner = orig })
+
+	config := func(baseURL, helper string, retries int) string {
+		return fmt.Sprintf("providers: [{name: a, base_url: %s, auth: {cmd: [%s]}}]\nnetwork: {retries: %d, keep_warm: 0s}\n",
+			baseURL, helper, retries)
+	}
+	path := writeConfig(t, config(up.URL, "login", 0))
+	srv, err := NewServer(path, slogDiscard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := httptest.NewServer(srv)
+	defer relay.Close()
+	srv.discover(srv.st.Load(), true)
+	ask := func() int {
+		status, _ := postBody(t, relay.URL+"/v1/messages", []byte(`{"model":"found"}`))
+		return status
+	}
+	reload := func(body string) {
+		t.Helper()
+		before := srv.st.Load()
+		writeFile(t, path, body)
+		bump(t, path)
+		srv.reloadIfChanged()
+		if srv.st.Load() == before {
+			t.Fatal("config was not reloaded")
+		}
+	}
+	if status := ask(); status != 200 || tokenRuns.Load() != 1 {
+		t.Fatalf("before the reload: status %d, token helper ran %d times", status, tokenRuns.Load())
+	}
+
+	modelsDown.Store(true) // the poll a reload starts cannot refill the list
+	reload(config(up.URL, "login", 1))
+	if status := ask(); status != 200 {
+		t.Errorf("a reload dropped the discovered models: status %d", status)
+	}
+	if got := tokenRuns.Load(); got != 1 {
+		t.Errorf("a reload with unchanged auth ran the token helper again (%d runs)", got)
+	}
+
+	reload(config(up.URL, "login-again", 1))
+	if status := ask(); status != 200 || tokenRuns.Load() != 2 {
+		t.Errorf("changed auth must get a new credential: status %d, %d helper runs", status, tokenRuns.Load())
+	}
+
+	reload(config(moved.URL, "login-again", 1))
+	if status := ask(); status != http.StatusBadRequest {
+		t.Errorf("a provider that moved must not keep the old endpoint's models: status %d", status)
+	}
+}

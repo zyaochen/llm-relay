@@ -57,6 +57,9 @@ Store the secret once (macOS Keychain): `security add-generic-password -U -s llm
 Model lists are polled every 10 minutes. A provider whose slots are all busy
 is asked again after a minute; a failing one backs off from 1 minute up to
 10, with one warning per failure streak and one line when it recovers.
+A config reload keeps a provider's discovered models while its `base_url` is
+unchanged and its cached token while its `auth` is unchanged, so editing
+another setting neither drops models until the next poll nor re-runs `auth.cmd`.
 
 Each request's model (a `[1m]`-style suffix is ignored) gets an ordered
 candidate list, shown by `llm-relay routes`:
