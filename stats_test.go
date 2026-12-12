@@ -38,6 +38,7 @@ func TestStatsAggregatesTheLog(t *testing.T) {
 		fmt.Sprintf(`time=%s level=INFO msg=proxied path=/v1/messages model=big provider=a status=200 ms=3000`, ts(time.Hour)),
 		fmt.Sprintf(`time=%s level=INFO msg=proxied path=/v1/messages model=big provider=a status=524 ms=190000`, ts(time.Hour)),
 		fmt.Sprintf(`time=%s level=INFO msg="waited for a free provider slot" provider=a model=small priority=false limit=4 waited=1m30s`, ts(time.Hour)),
+		fmt.Sprintf(`time=%s level=INFO msg="gave up waiting for a provider slot" provider=a model=small priority=false limit=4 waited=2m0s`, ts(time.Hour)),
 		fmt.Sprintf(`time=%s level=WARN msg="upstream lost mid-stream; ended early so the client re-asks without streaming" model=small provider=a status=200 ms=5`, ts(time.Hour)),
 		fmt.Sprintf(`time=%s level=WARN msg="connection error; retrying same provider" provider=a retry=1`, ts(time.Hour)),
 		`garbage "line`,
@@ -57,7 +58,7 @@ func TestStatsAggregatesTheLog(t *testing.T) {
 	if big.ok != 2 || big.failed != 1 || pct(big.ms, .5) != 3000 {
 		t.Errorf("big: %+v", big)
 	}
-	if small.failed != 1 || len(small.waits) != 1 || small.waits[0] != 90 {
+	if small.failed != 1 || len(small.waits) != 1 || small.waits[0] != 90 || small.gaveUp != 1 {
 		t.Errorf("small: %+v", small)
 	}
 	if p := agg.providers["a"]; p.status[statusOriginTimeout] != 1 || p.midstreamEnd != 1 || p.connRetries != 1 {
@@ -101,7 +102,11 @@ func TestRotatingFileKeepsNFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r2.Close()
+	defer func() {
+		if err := r2.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if r2.size != int64(len(line)) {
 		t.Errorf("size after reopen = %d", r2.size)
 	}

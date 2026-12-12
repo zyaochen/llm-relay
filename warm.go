@@ -87,8 +87,11 @@ func (s *Server) warm(ctx context.Context, l *lane, p *provider) {
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
 	})
+	// A skipped attempt counts too, so a busy provider is asked again after
+	// keep_warm rather than at every check.
+	s.activity.touch(laneKey(p.cfg.Name, l.id))
 	// Never take a slot a client could use; if all are busy the connections are warm anyway.
-	_, ids, err := s.fetchModelsOn(withSlotPolicy(ctx, slotTry), l, p, "/v1/models")
+	_, ids, err := s.fetchModelsOn(withSlotPolicy(ctx, slotTry), func() *lane { return l }, p, "/v1/models")
 	if err != nil {
 		s.log.Debug("keep-warm failed", "provider", p.cfg.Name, "lane", l.id, "reused_conn", reused, "err", err)
 		return

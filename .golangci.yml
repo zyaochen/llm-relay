@@ -1,0 +1,16 @@
+version: "2"
+linters:
+  settings:
+    errcheck:
+      # The repo does not check these on purpose: a failed Close on a body,
+      # connection, listener or log file, or a failed write to a client or a
+      # terminal, leaves nothing to do. Every other unchecked error is reported.
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+        - (io.Closer).Close
+        - (*os.File).Close
+        - (net.Conn).Close
+        - (net.Listener).Close
+        - (*net/http.Server).Close

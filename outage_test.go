@@ -159,4 +159,86 @@ func TestOutageStatus(t *testing.T) {
 	}
 }
 
+// A provider whose credential cannot be obtained is not a network outage: the
+// request must fail at once with the reason, not hang for outage_wait.
+func TestCredentialFailureIsNotHeldAsAnOutage(t *testing.T) {
+	fastOutage(t)
+	var hits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+	defer up.Close()
+	t.Setenv("RELAY_TOKEN_MISSING", "")
+	var logs syncBuffer
+	srv, err := NewServer(writeConfig(t, fmt.Sprintf(
+		"providers: [{name: a, base_url: %s, auth: {env: RELAY_TOKEN_MISSING}, discover: false, models: [m]}]\n"+
+			"network: {retries: 2, keep_warm: 0s, outage_wait: 1m}\n", up.URL)), slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := httptest.NewServer(srv)
+	defer relay.Close()
+
+	start := time.Now()
+	resp, err := http.Post(relay.URL+"/v1/messages", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 503 || resp.Header.Get("Retry-After") == "" ||
+		!strings.Contains(string(b), "a(credential)") || !strings.Contains(string(b), "RELAY_TOKEN_MISSING is empty") {
+		t.Fatalf("want a retryable 503 naming the credential problem, got %d %s", resp.StatusCode, b)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("a credential failure must not be held like an outage, took %v", took)
+	}
+	if srv.outageSince.Load() != 0 {
+		t.Error("a credential failure must not open a network outage")
+	}
+	if logs.count("credential unavailable") != 1 || logs.count("retrying same provider") != 0 ||
+		logs.count("network outage") != 0 || hits.Load() != 0 {
+		t.Errorf("want one credential warning and no resend, upstream hits=%d logs:\n%s", hits.Load(), logs.String())
+	}
+}
+
+func TestCredentialFailureFailsOverToTheNextProvider(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "from b")
+	}))
+	defer up.Close()
+	t.Setenv("RELAY_TOKEN_MISSING", "")
+	t.Setenv("RELAY_TOKEN", "tok")
+	srv, err := NewServer(writeConfig(t, fmt.Sprintf(`
+providers:
+  - {name: a, base_url: %s, auth: {env: RELAY_TOKEN_MISSING}, discover: false, models: [m]}
+  - {name: b, base_url: %s, auth: {env: RELAY_TOKEN}, discover: false, models: [m]}
+network: {retries: 0, keep_warm: 0s}
+`, up.URL, up.URL)), slogDiscard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := httptest.NewServer(srv)
+	defer relay.Close()
+
+	resp, err := http.Post(relay.URL+"/v1/messages", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 || string(b) != "from b" ||
+		!strings.HasPrefix(resp.Header.Get("X-Relay-Failover"), "a(credential)") {
+		t.Fatalf("want b's answer after a's credential failed, got %d %q via %q", resp.StatusCode, b,
+			resp.Header.Get("X-Relay-Failover"))
+	}
+	if got := srv.health.Order("m", []string{"a", "b"}); got[0] != "b" {
+		t.Errorf("a should be tried after b while its credential is failing, got %v", got)
+	}
+}
+
 func slogDiscard() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
