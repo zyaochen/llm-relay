@@ -102,7 +102,11 @@ func TestRotatingFileKeepsNFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r2.Close()
+	defer func() {
+		if err := r2.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if r2.size != int64(len(line)) {
 		t.Errorf("size after reopen = %d", r2.size)
 	}

@@ -121,7 +121,11 @@ func serve(configPath string) error {
 		if err != nil {
 			return fmt.Errorf("open log: %w", err)
 		}
-		defer f.Close()
+		defer func() {
+			if err := f.Close(); err != nil {
+				fmt.Fprintln(os.Stderr, "llm-relay: close log:", err)
+			}
+		}()
 		out = f
 	}
 	log := slog.New(slog.NewTextHandler(out, opts))
