@@ -84,6 +84,7 @@ type modelStats struct {
 	ok, failed int
 	ms         []float64 // request duration, successful requests
 	waits      []float64 // seconds waited for a provider slot
+	gaveUp     int       // client left while still queued for a slot
 
 	// token usage, from replies whose usage the relay read (Messages API)
 	replies                        int
@@ -171,6 +172,8 @@ func (a *statsAgg) add(kv map[string]string) {
 			m := a.model(kv["model"])
 			m.waits = append(m.waits, d.Seconds())
 		}
+	case msg == "gave up waiting for a provider slot":
+		a.model(kv["model"]).gaveUp++
 	case msg == "failover":
 		a.provider(kv["from"]).failovers++
 	case msg == "connection error; retrying same provider":
@@ -271,12 +274,14 @@ func (a *statsAgg) renderModels(w io.Writer) error {
 		return mi.ok+mi.failed > mj.ok+mj.failed
 	})
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "MODEL\tREQS\tFAILED\tP50\tP90\tSLOT WAITS\tWAIT P50\tWAIT P90\tWAITED")
+	// LEFT QUEUE: the client hung up while the request still queued for a slot;
+	// those never reached a provider and are not in REQS.
+	fmt.Fprintln(tw, "MODEL\tREQS\tFAILED\tP50\tP90\tSLOT WAITS\tWAIT P50\tWAIT P90\tWAITED\tLEFT QUEUE")
 	for _, n := range names {
 		m := a.models[n]
-		fmt.Fprintf(tw, "%s\t%d\t%d\t%.1fs\t%.1fs\t%d\t%.1fs\t%.1fs\t%s\n", n, m.ok+m.failed, m.failed,
+		fmt.Fprintf(tw, "%s\t%d\t%d\t%.1fs\t%.1fs\t%d\t%.1fs\t%.1fs\t%s\t%d\n", n, m.ok+m.failed, m.failed,
 			pct(m.ms, .5)/1000, pct(m.ms, .9)/1000, len(m.waits), pct(m.waits, .5), pct(m.waits, .9),
-			time.Duration(sum(m.waits)*float64(time.Second)).Round(time.Second))
+			time.Duration(sum(m.waits)*float64(time.Second)).Round(time.Second), m.gaveUp)
 	}
 	return tw.Flush()
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -451,5 +452,153 @@ func TestPriorityConfigValidation(t *testing.T) {
 	if !isPriority(ProviderConfig{PriorityModels: []string{"claude-opus-*"}}, "claude-opus-5-5[1m]") ||
 		isPriority(ProviderConfig{PriorityModels: []string{"claude-opus-*"}}, "claude-haiku-4-5") {
 		t.Error("isPriority must match normalized model ids against the globs")
+	}
+}
+
+func promoteAfter(t *testing.T, d time.Duration) {
+	t.Helper()
+	orig := normalPromoteAfter
+	normalPromoteAfter = d
+	t.Cleanup(func() { normalPromoteAfter = orig })
+}
+
+// Strict priority starves a normal request while priority ones keep coming;
+// once it has waited long enough it is served in arrival order with them.
+func TestLimiterPromotesAStarvedNormalRequest(t *testing.T) {
+	promoteAfter(t, 50*time.Millisecond)
+	l := newLimiter(1, 0)
+	hold, _, err := l.acquire(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	order := make(chan string, 3)
+	waitGranted(t, l, false, "normal", order)
+	waitQueued(t, l, 1)
+	waitGranted(t, l, true, "priority-old", order)
+	waitQueued(t, l, 2)
+	time.Sleep(80 * time.Millisecond) // the normal request comes of age
+	waitGranted(t, l, true, "priority-new", order)
+	waitQueued(t, l, 3)
+	hold()
+	got := []string{<-order, <-order, <-order}
+	if want := "normal priority-old priority-new"; strings.Join(got, " ") != want {
+		t.Fatalf("grant order = %v, want %s", got, want)
+	}
+	if inUse, waiting, _ := l.counts(); inUse != 0 || waiting != 0 || l.normalInUse != 0 {
+		t.Fatalf("leaked: in use %d (normal %d), waiting %d", inUse, l.normalInUse, waiting)
+	}
+}
+
+// A promoted normal request may use a slot priority traffic left idle, but
+// normal requests together never hold more than n-reserved slots.
+func TestLimiterPromotionKeepsTheReservedSlot(t *testing.T) {
+	promoteAfter(t, 50*time.Millisecond)
+	l := newLimiter(2, 1)
+	prio, _, err := l.acquire(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One priority request holds the normal share; nothing is released, so only
+	// coming of age can serve the normal one, on the idle reserved slot.
+	first, waited, err := l.acquire(context.Background(), false)
+	if err != nil || waited < 40*time.Millisecond || waited > 2*time.Second {
+		t.Fatalf("a starved normal request should be served once promoted: waited=%v err=%v", waited, err)
+	}
+	prio()
+	// Now a normal request holds the normal share: a second one must keep
+	// waiting however old it gets, leaving the other slot for priority.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, _, err := l.acquire(ctx, false); err == nil {
+		t.Fatal("normal requests took more than n-reserved slots")
+	}
+	if release, waited, err := l.acquire(context.Background(), true); err != nil || waited != 0 {
+		t.Fatalf("the reserved slot should be free for priority: waited=%v err=%v", waited, err)
+	} else {
+		release()
+	}
+	first()
+	if inUse, waiting, _ := l.counts(); inUse != 0 || waiting != 0 || l.normalInUse != 0 {
+		t.Fatalf("leaked: in use %d (normal %d), waiting %d", inUse, l.normalInUse, waiting)
+	}
+}
+
+// A queued request is put on a lane when it gets its slot, not when it
+// arrived: by then the lane that was busy may be the idle one. A client that
+// leaves the queue is logged, since it never shows up as proxied.
+func TestQueuedRequestPicksItsLaneAfterTheSlot(t *testing.T) {
+	up := newCapped(t, 1, 0)
+	t.Setenv("RELAY_TOKEN", "tok")
+	var logs syncBuffer
+	srv, err := NewServer(writeConfig(t, fmt.Sprintf(
+		"providers: [{name: a, base_url: %s, auth: {env: RELAY_TOKEN}, discover: false, models: [m], max_concurrent: 1}]\n"+
+			"network: {retries: 0, keep_warm: 0s, connections: 2, outage_wait: 0s}\n", up.URL)),
+		slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := httptest.NewServer(srv)
+	defer relay.Close()
+	lim := srv.limits.get(srv.st.Load().cfg.Providers[0])
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, relay.URL+"/v1/messages?hang=1", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder, err := http.DefaultClient.Do(req) // holds the only slot, on lane 0
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lane := holder.Header.Get("X-Relay-Lane"); lane != "0" {
+		t.Fatalf("the first request should use lane 0, got %s", lane)
+	}
+
+	// A client that gives up while queued.
+	quitCtx, quit := context.WithCancel(context.Background())
+	quitReq, err := http.NewRequestWithContext(quitCtx, http.MethodPost, relay.URL+"/v1/messages", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	quitDone := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(quitReq)
+		if err == nil {
+			resp.Body.Close()
+		}
+		quitDone <- err
+	}()
+	waitQueued(t, lim, 1)
+	quit()
+	if err := <-quitDone; err == nil {
+		t.Fatal("the cancelled request should fail")
+	}
+	if !waitUntil(2*time.Second, func() bool { return logs.count("gave up waiting for a provider slot") == 1 }) ||
+		!strings.Contains(logs.String(), "model=m") {
+		t.Fatalf("a client leaving the queue must be logged with its model:\n%s", logs.String())
+	}
+
+	queued := make(chan *http.Response, 1)
+	go func() {
+		resp, err := http.Post(relay.URL+"/v1/messages", "application/json", strings.NewReader(`{"model":"m"}`))
+		if err != nil {
+			t.Errorf("queued request: %v", err)
+			queued <- nil
+			return
+		}
+		queued <- resp
+	}()
+	waitQueued(t, lim, 1) // it arrived while lane 0 was the busy one
+	cancel()
+	holder.Body.Close()
+	resp := <-queued
+	if resp == nil {
+		return
+	}
+	defer resp.Body.Close()
+	if lane := resp.Header.Get("X-Relay-Lane"); resp.StatusCode != 200 || lane != "0" {
+		t.Errorf("want the queued request on lane 0, idle by the time it got the slot; got %d on lane %s",
+			resp.StatusCode, lane)
 	}
 }

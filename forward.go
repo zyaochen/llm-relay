@@ -271,17 +271,24 @@ var retryBackoff = func(n int) time.Duration { return time.Duration(n) * 300 * t
 // lost.
 func (s *Server) attemptRetrying(r *http.Request, st *state, p *provider, body []byte) (*http.Response, error) {
 	retries := *st.cfg.Network.Retries
-	l := s.laneFor(p, nil)
+	var used, failed *lane
+	pick := func() *lane {
+		used = s.laneFor(p, failed)
+		return used
+	}
 	for n := 0; ; n++ {
-		resp, err := s.attempt(r, l, p, body)
+		used = nil
+		resp, err := s.attempt(r, pick, p, body)
 		var cerr credentialError
 		if err == nil || n >= retries || r.Context().Err() != nil || errors.As(err, &cerr) {
 			return resp, err
 		}
-		failed := l
-		l = s.laneFor(p, failed)
-		s.log.Warn("connection error; retrying same provider", "provider", p.cfg.Name,
-			"retry", n+1, "of", retries, "lane", failed.id, "next_lane", l.id, "err", err)
+		attrs := []any{"provider", p.cfg.Name, "retry", n + 1, "of", retries, "err", err}
+		if used != nil { // nil: the request failed before it was put on a lane
+			failed = used
+			attrs = append(attrs, "lane", failed.id)
+		}
+		s.log.Warn("connection error; retrying same provider", attrs...)
 		select {
 		case <-time.After(retryBackoff(n + 1)):
 		case <-r.Context().Done():
@@ -303,10 +310,10 @@ func writeRetryable(w http.ResponseWriter, msg string) {
 
 // attempt sends to one provider. Recoverable rejections are retried on the same
 // provider: an expired helper token, and foreign thinking signatures.
-func (s *Server) attempt(r *http.Request, l *lane, p *provider, body []byte) (*http.Response, error) {
-	resp, err := s.sendRefreshing(r, l, p, body)
+func (s *Server) attempt(r *http.Request, pick lanePicker, p *provider, body []byte) (*http.Response, error) {
+	resp, err := s.sendRefreshing(r, pick, p, body)
 	if err == nil && resp.StatusCode == http.StatusBadRequest && strings.HasSuffix(r.URL.Path, "/messages") {
-		resp, err = s.retrySanitized(r, l, p, body, resp)
+		resp, err = s.retrySanitized(r, pick, p, body, resp)
 	}
 	if err != nil || resp.StatusCode >= 300 {
 		return resp, err
@@ -338,11 +345,11 @@ func awaitFirstByte(resp *http.Response) error {
 
 // sendRefreshing refreshes a helper token once on 401; helper tokens can
 // expire upstream before our TTL does.
-func (s *Server) sendRefreshing(r *http.Request, l *lane, p *provider, body []byte) (*http.Response, error) {
-	resp, err := s.send(r.Context(), l, p, r.Method, r.URL.RequestURI(), r.Header, body, false)
+func (s *Server) sendRefreshing(r *http.Request, pick lanePicker, p *provider, body []byte) (*http.Response, error) {
+	resp, err := s.send(r.Context(), pick, p, r.Method, r.URL.RequestURI(), r.Header, body, false)
 	if err == nil && resp.StatusCode == http.StatusUnauthorized && p.cred.Refreshable() {
 		resp.Body.Close()
-		resp, err = s.send(r.Context(), l, p, r.Method, r.URL.RequestURI(), r.Header, body, true)
+		resp, err = s.send(r.Context(), pick, p, r.Method, r.URL.RequestURI(), r.Header, body, true)
 	}
 	return resp, err
 }
@@ -439,15 +446,16 @@ func (s *Server) logRelayEnd(r *http.Request, err error, messages bool, attrs []
 	}
 }
 
-// send issues one upstream request on lane l with the provider's credential
-// swapped in for whatever the client presented. The lane counts the request as
-// in flight until the response body is closed.
-func (s *Server) send(ctx context.Context, l *lane, p *provider, method, uri string, h http.Header, body []byte, refresh bool) (*http.Response, error) {
+// send issues one upstream request with the provider's credential swapped in
+// for whatever the client presented. The lane is picked only once the request
+// holds a provider slot: it may have queued for minutes, and the lane that was
+// best when it arrived can have stalled or filled up since. The lane counts
+// the request as in flight until the response body is closed.
+func (s *Server) send(ctx context.Context, pick lanePicker, p *provider, method, uri string, h http.Header, body []byte, refresh bool) (*http.Response, error) {
 	token, err := p.cred.Get(ctx, refresh)
 	if err != nil {
 		return nil, credentialError{err}
 	}
-	s.activity.touch(laneKey(p.cfg.Name, l.id))
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
@@ -475,6 +483,8 @@ func (s *Server) send(ctx context.Context, l *lane, p *provider, method, uri str
 	if err != nil {
 		return nil, err
 	}
+	l := pick()
+	s.activity.touch(laneKey(p.cfg.Name, l.id))
 	l.begin()
 	resp, err := l.client.Do(req)
 	if err != nil {

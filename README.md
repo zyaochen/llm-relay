@@ -113,9 +113,9 @@ CLIs don't fail:
 | Hedged TLS dial | a handshake still running after 2 s is raced by another on the next IP, up to 3; first wins | `hedge_after: 2s`, `max_parallel: 3`, `connect_timeout: 15s` |
 | Keep-warm | providers idle for 30 s get a cheap `GET /v1/models`, so requests reuse a live HTTP/2 connection and never wait for a handshake | `keep_warm: 30s` (0 disables) |
 | Health pings | HTTP/2 connections quiet for 45 s are pinged; no pong in 20 s → dropped before a request lands on them | fixed |
-| Lanes | each provider gets independent connections; a new request avoids a lane that has requests in flight but no byte for 5 s, then picks the least busy; quiet traffic stays on lane 0 with the others warm as standbys | `connections: 2` (1–4) |
+| Lanes | each provider gets independent connections; a request avoids a lane that has requests in flight but no byte for 5 s, then picks the least busy (chosen when it gets its provider slot, not when it started queueing); quiet traffic stays on lane 0 with the others warm as standbys | `connections: 2` (1–4) |
 | Same-provider retry | no response at all (reset, EOF, dial failure) → resend to the same provider, on another lane, before failing over | `retries: 1` |
-| Concurrency limit | at most `max_concurrent` requests in flight per provider (a whole stream holds a slot); the rest queue FIFO in the relay instead of drawing the gateway's 429. A concurrency 429 that still arrives (another client on the same key) is resent to the same provider for up to 60 s, no cooldown, no failover. Models matching `priority_models` are served before others, and `reserved_slots` of the cap are kept for them | `providers[].max_concurrent` (e.g. 4), `priority_models`, `reserved_slots` |
+| Concurrency limit | at most `max_concurrent` requests in flight per provider (a whole stream holds a slot); the rest queue FIFO in the relay instead of drawing the gateway's 429. A concurrency 429 that still arrives (another client on the same key) is resent to the same provider for up to 60 s, no cooldown, no failover. Models matching `priority_models` are served before others, and `reserved_slots` of the cap are kept for them; another request that has queued 30 s is served in arrival order with them | `providers[].max_concurrent` (e.g. 4), `priority_models`, `reserved_slots` |
 | Outage hold | no provider gives any HTTP answer (network down: DNS/TLS failing everywhere) → the request is held and retried (1 s doubling to 10 s) until the network is back; the client just sees a slow reply | `outage_wait: 3m` (0 = fail fast) |
 | Stale-if-error DNS | resolver fails → the last good answer (≤ 24 h) is used; counted as `stale_dns` in status | — |
 | Retryable failure | still unreachable after the hold → `503` + `Retry-After: 3` + `x-should-retry: true`, which Claude Code and Codex retry (10 tries for Claude Code, so a held relay stretches its tolerance from a few minutes to ~35) | — |
@@ -141,6 +141,17 @@ providers:
 
 `llm-relay status` shows `reserved` and `waiting_priority` per provider; each
 slot wait is logged with its model and `priority=true|false`.
+
+Priority alone would starve the other models while priority requests keep
+arriving, so a request that has queued for 30 s (fixed) is treated like a
+priority one and served in arrival order. The other models together still
+never hold more than `max_concurrent - reserved_slots` slots. Under an
+overload lasting longer than that, the interactive model therefore waits
+behind older background requests.
+
+A client that hangs up while its request still queues is logged as
+`gave up waiting for a provider slot` and counted under `LEFT QUEUE` in
+`llm-relay stats`; such a request never reached a provider.
 
 Measure a path with `llm-relay probe [-n 20] <provider>` (fresh single vs
 hedged handshakes); `llm-relay status` shows per-provider dial counters — few

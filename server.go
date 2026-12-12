@@ -190,13 +190,13 @@ func (s *Server) reloadIfChanged() {
 // fetchModels GETs a provider's model list and returns raw entries plus ids.
 func (s *Server) fetchModels(ctx context.Context, p *provider, uri string) ([]json.RawMessage, []string, error) {
 	// Don't queue /model behind long streams: wait briefly for a slot, else skip.
-	return s.fetchModelsOn(withSlotPolicy(ctx, slotBrief), s.laneFor(p, nil), p, uri)
+	return s.fetchModelsOn(withSlotPolicy(ctx, slotBrief), func() *lane { return s.laneFor(p, nil) }, p, uri)
 }
 
-// fetchModelsOn is fetchModels on a given lane; it reads the whole body, so
-// the connection goes back to that lane's pool.
-func (s *Server) fetchModelsOn(ctx context.Context, l *lane, p *provider, uri string) ([]json.RawMessage, []string, error) {
-	resp, err := s.send(ctx, l, p, http.MethodGet, uri, http.Header{"Accept-Encoding": {"identity"}}, nil, false)
+// fetchModelsOn is fetchModels on the lane pick chooses; it reads the whole
+// body, so the connection goes back to that lane's pool.
+func (s *Server) fetchModelsOn(ctx context.Context, pick lanePicker, p *provider, uri string) ([]json.RawMessage, []string, error) {
+	resp, err := s.send(ctx, pick, p, http.MethodGet, uri, http.Header{"Accept-Encoding": {"identity"}}, nil, false)
 	if err != nil {
 		return nil, nil, err
 	}

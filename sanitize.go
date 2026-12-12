@@ -18,7 +18,7 @@ var anthropicSig = regexp.MustCompile(`^[A-Za-z0-9+/]{200,}={0,2}$`)
 // never reaches here, so it is never rewritten. Pass 1 drops only foreign
 // thinking blocks; pass 2 drops all of them. Text, tool calls and tool results
 // are never touched, so the conversation itself is preserved.
-func (s *Server) retrySanitized(r *http.Request, l *lane, p *provider, body []byte, resp *http.Response) (*http.Response, error) {
+func (s *Server) retrySanitized(r *http.Request, pick lanePicker, p *provider, body []byte, resp *http.Response) (*http.Response, error) {
 	for _, foreignOnly := range []bool{true, false} {
 		peek, err := peekBody(resp)
 		if err != nil {
@@ -39,7 +39,7 @@ func (s *Server) retrySanitized(r *http.Request, l *lane, p *provider, body []by
 		resp.Body.Close()
 		s.log.Warn("thinking signature rejected; retrying without those blocks",
 			"provider", p.cfg.Name, "removed", n, "foreign_only", foreignOnly)
-		if resp, err = s.sendRefreshing(r, l, p, clean); err != nil {
+		if resp, err = s.sendRefreshing(r, pick, p, clean); err != nil {
 			return nil, err
 		}
 		if resp.StatusCode != http.StatusBadRequest {

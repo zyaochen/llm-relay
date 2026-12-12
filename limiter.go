@@ -19,18 +19,29 @@ import (
 // twice its volume and used to hold every slot while the main turn queued.
 // reserved slots are never given to normal requests, so a priority request
 // usually finds one free without waiting at all.
+//
+// Strict priority starves: while priority requests keep arriving, a normal one
+// never reaches the front. So a normal request that has waited
+// normalPromoteAfter is served like a priority one, in arrival order. Normal
+// requests still never hold more than n-reserved slots.
 type limiter struct {
 	n, reserved int // n <= 0: unlimited
 
-	mu      sync.Mutex
-	inUse   int
-	waiters [2]list.List // [normal, priority] of *waiter
+	mu          sync.Mutex
+	inUse       int
+	normalInUse int          // of inUse, held by normal requests
+	waiters     [2]list.List // [normal, priority] of *waiter
 }
 
 type waiter struct {
 	ready   chan struct{}
+	since   time.Time
 	granted bool // set under mu when a slot is handed over
 }
+
+// normalPromoteAfter is how long a normal request queues behind priority ones
+// before it is served like them; a var for tests.
+var normalPromoteAfter = 30 * time.Second
 
 func newLimiter(n, reserved int) *limiter {
 	if n <= 0 {
@@ -45,46 +56,80 @@ func (l *limiter) limit() int { return max(l.n, 0) }
 func (l *limiter) counts() (inUse, waiting, waitingPriority int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.inUse, l.waiters[0].Len() + l.waiters[1].Len(), l.waiters[1].Len()
+	return l.inUse, l.waiters[classNormal].Len() + l.waiters[classPriority].Len(), l.waiters[classPriority].Len()
 }
 
-// free reports whether a request of the given class may take a slot now.
-// Called with mu held.
-func (l *limiter) free(priority bool) bool {
-	if priority {
-		return l.inUse < l.n
-	}
-	return l.inUse < l.n-l.reserved
-}
+const (
+	classNormal = iota
+	classPriority
+	classNone = -1
+)
 
 func class(priority bool) int {
 	if priority {
-		return 1
+		return classPriority
 	}
-	return 0
+	return classNormal
 }
 
-func (l *limiter) releaser() func() {
+func (l *limiter) releaser(c int) func() {
 	var once sync.Once
-	return func() { once.Do(l.release) }
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.giveBack(c)
+		})
+	}
 }
 
-func (l *limiter) release() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+// giveBack returns a slot held by class c and passes it on. Called with mu held.
+func (l *limiter) giveBack(c int) {
 	l.inUse--
+	if c == classNormal {
+		l.normalInUse--
+	}
 	l.handOver()
 }
 
-// handOver gives freed slots to waiters, priority class first. Called with mu held.
+// front returns the class's longest-waiting request, nil if none. Called with mu held.
+func (l *limiter) front(c int) *waiter {
+	if e := l.waiters[c].Front(); e != nil {
+		return e.Value.(*waiter)
+	}
+	return nil
+}
+
+// next picks the class whose first waiter takes a slot now, classNone if none
+// may. Called with mu held.
+func (l *limiter) next(now time.Time) int {
+	if l.inUse >= l.n {
+		return classNone
+	}
+	normal, priority := l.front(classNormal), l.front(classPriority)
+	promoted := normal != nil && l.normalInUse < l.n-l.reserved && now.Sub(normal.since) >= normalPromoteAfter
+	switch {
+	case promoted && (priority == nil || normal.since.Before(priority.since)):
+		return classNormal
+	case priority != nil:
+		return classPriority
+	case normal != nil && l.inUse < l.n-l.reserved:
+		return classNormal
+	}
+	return classNone
+}
+
+// handOver gives free slots to the waiters next in line. Called with mu held.
 func (l *limiter) handOver() {
-	for c := 1; c >= 0; c-- {
-		for l.waiters[c].Len() > 0 && l.free(c == 1) {
-			w := l.waiters[c].Remove(l.waiters[c].Front()).(*waiter)
-			w.granted = true
-			l.inUse++
-			close(w.ready)
+	now := time.Now()
+	for c := l.next(now); c != classNone; c = l.next(now) {
+		w := l.waiters[c].Remove(l.waiters[c].Front()).(*waiter)
+		w.granted = true
+		l.inUse++
+		if c == classNormal {
+			l.normalInUse++
 		}
+		close(w.ready)
 	}
 }
 
@@ -93,30 +138,44 @@ func (l *limiter) acquire(ctx context.Context, priority bool) (func(), time.Dura
 	if l.n <= 0 {
 		return func() {}, 0, nil
 	}
+	c := class(priority)
+	w := &waiter{ready: make(chan struct{}), since: time.Now()}
 	l.mu.Lock()
-	if l.waiters[class(priority)].Len() == 0 && l.free(priority) {
-		l.inUse++
-		l.mu.Unlock()
-		return l.releaser(), 0, nil
-	}
-	w := &waiter{ready: make(chan struct{})}
-	e := l.waiters[class(priority)].PushBack(w)
+	e := l.waiters[c].PushBack(w)
+	l.handOver()
+	granted := w.granted
 	l.mu.Unlock()
+	if granted {
+		return l.releaser(c), 0, nil
+	}
 
-	start := time.Now()
-	select {
-	case <-w.ready:
-		return l.releaser(), time.Since(start), nil
-	case <-ctx.Done():
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		if w.granted { // the slot arrived as the client gave up: pass it on
-			l.inUse--
+	// Slots are handed over when one is released; nothing else would notice a
+	// normal request coming of age while a reserved slot sits free.
+	var promote <-chan time.Time
+	if !priority {
+		t := time.NewTimer(normalPromoteAfter)
+		defer t.Stop()
+		promote = t.C
+	}
+	for {
+		select {
+		case <-w.ready:
+			return l.releaser(c), time.Since(w.since), nil
+		case <-promote:
+			promote = nil
+			l.mu.Lock()
 			l.handOver()
-		} else {
-			l.waiters[class(priority)].Remove(e)
+			l.mu.Unlock()
+		case <-ctx.Done():
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			if w.granted { // the slot arrived as the client gave up: pass it on
+				l.giveBack(c)
+			} else {
+				l.waiters[c].Remove(e)
+			}
+			return nil, time.Since(w.since), ctx.Err()
 		}
-		return nil, time.Since(start), ctx.Err()
 	}
 }
 
@@ -127,11 +186,12 @@ func (l *limiter) tryAcquire() (func(), bool) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.waiters[0].Len()+l.waiters[1].Len() > 0 || !l.free(false) {
+	if l.waiters[classNormal].Len()+l.waiters[classPriority].Len() > 0 || l.inUse >= l.n-l.reserved {
 		return nil, false
 	}
 	l.inUse++
-	return l.releaser(), true
+	l.normalInUse++
+	return l.releaser(classNormal), true
 }
 
 // limiters keeps one limiter per provider across config reloads; a provider
@@ -222,12 +282,16 @@ func (s *Server) takeSlot(ctx context.Context, p *provider) (func(), error) {
 	model := requestModel(ctx)
 	priority := isPriority(p.cfg, model)
 	release, waited, err := lim.acquire(ctx, priority)
+	attrs := []any{"provider", p.cfg.Name, "model", model, "priority", priority, "limit", lim.limit(),
+		"waited", waited.Round(time.Millisecond)}
 	if err != nil {
+		// The client hung up (or timed out) in the queue; without this line a
+		// request that never got a slot leaves no trace at all.
+		s.log.Info("gave up waiting for a provider slot", attrs...)
 		return nil, err
 	}
 	if waited > 0 {
-		s.log.Info("waited for a free provider slot", "provider", p.cfg.Name, "model", model,
-			"priority", priority, "limit", lim.limit(), "waited", waited.Round(time.Millisecond))
+		s.log.Info("waited for a free provider slot", attrs...)
 	}
 	return release, nil
 }
