@@ -26,7 +26,9 @@ func TestClassify(t *testing.T) {
 		{402, ``, failQuota},
 		{403, `error code: 1010`, failTransient},
 		{403, `{"error":"insufficient_quota"}`, failQuota},
-		{429, `{"error":"rate limit exceeded"}`, failTransient},
+		{429, `{"error":"rate limit exceeded"}`, failRateLimit},
+		{429, `{"error":{"code":"ModelAccountTpmRateLimitExceeded","message":"TPM (Tokens Per Minute) limit of the model is exceeded.","type":"TooManyRequests"}}`, failRateLimit},
+		{429, ``, failRateLimit},
 		{429, `{"error":"You exceeded your current quota"}`, failQuota},
 		{429, `今日额度已用完`, failQuota},
 		{429, `429 最多同时 4 个请求，请稍后重试。`, failConcurrency},
@@ -288,8 +290,40 @@ func TestAllCoolingStillTries(t *testing.T) {
 	}
 }
 
+func TestRateLimitReset(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		hdr  http.Header
+		want time.Duration
+	}{
+		{"empty", http.Header{}, 0},
+		{"retry-after-float", http.Header{"Retry-After": {"2.5"}}, 2500 * time.Millisecond},
+		{"anthropic-rfc3339", http.Header{"Anthropic-Ratelimit-Tokens-Reset": {"2026-12-16T10:00:25Z"}}, 25 * time.Second},
+		{"openai-duration", http.Header{"X-Ratelimit-Reset-Tokens": {"12s"}}, 12 * time.Second},
+		{"unix-ts", http.Header{"X-Ratelimit-Reset": {fmt.Sprint(now.Add(40 * time.Second).Unix())}}, 40 * time.Second},
+		{"max-across-headers", http.Header{
+			"Retry-After":              {"5"},
+			"X-Ratelimit-Reset-Tokens": {"18s"},
+		}, 18 * time.Second},
+		{"past-rfc3339", http.Header{"Anthropic-Ratelimit-Tokens-Reset": {"2026-12-16T09:59:00Z"}}, 0},
+	}
+	for _, tc := range cases {
+		if got := rateLimitReset(tc.hdr, now); got != tc.want {
+			t.Errorf("%s: rateLimitReset() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	sum := rateLimitHeaderSummary(http.Header{
+		"Retry-After":              {"15"},
+		"X-Ratelimit-Reset-Tokens": {"12s"},
+	})
+	if sum != "Retry-After=15, x-ratelimit-reset-tokens=12s" {
+		t.Errorf("rateLimitHeaderSummary = %q", sum)
+	}
+}
+
 func TestFailKindString(t *testing.T) {
-	if failQuota.String() != "quota" || failSkip.String() != "not_found" {
+	if failQuota.String() != "quota" || failSkip.String() != "not_found" || failRateLimit.String() != "rate_limit" {
 		t.Fatal(errors.New("unexpected failKind names"))
 	}
 }

@@ -64,12 +64,25 @@ func TestRelayMessagesSSEOnLoss(t *testing.T) {
 
 func TestRelayMessagesSSEErrorEvent(t *testing.T) {
 	in := ssev("message_start") + ssev("content_block_start") +
-		"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n"
+		"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n"
 	rec := httptest.NewRecorder()
 	called := false
 	err := relayMessagesSSE(rec, &chunked{data: in, size: 99, err: io.EOF}, func() { called = true }, &tokenUsage{})
-	if !errors.Is(err, errStreamErrorEvt) || !called || strings.Contains(rec.Body.String(), "overloaded") {
-		t.Fatalf("error event: err=%v cooled=%v body=%q", err, called, rec.Body.String())
+	if !errors.Is(err, errStreamErrorEvt) || !called || !strings.Contains(err.Error(), "overloaded_error") ||
+		strings.Contains(rec.Body.String(), "overloaded") {
+		t.Fatalf("overloaded error event: err=%v cooled=%v body=%q", err, called, rec.Body.String())
+	}
+
+	// Non-capacity stream errors must carry their detail in the log error but
+	// not cool an otherwise healthy provider.
+	in2 := ssev("message_start") +
+		"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad Bearer abcdefgh12345678\"}}\n\n"
+	rec = httptest.NewRecorder()
+	called = false
+	err = relayMessagesSSE(rec, &chunked{data: in2, size: 99, err: io.EOF}, func() { called = true }, &tokenUsage{})
+	if !errors.Is(err, errStreamErrorEvt) || called || !strings.Contains(err.Error(), "invalid_request_error") ||
+		strings.Contains(err.Error(), "abcdefgh12345678") {
+		t.Fatalf("non-capacity error event: err=%v cooled=%v", err, called)
 	}
 }
 
@@ -81,6 +94,9 @@ func TestSSEHelpers(t *testing.T) {
 	}
 	if got := sseEventName([]byte("data: {\"type\":\"ping\"}\n\n")); got != "ping" {
 		t.Errorf("name from data type = %q", got)
+	}
+	if got := sseEventName([]byte("data: { \"type\" : \"message_stop\" }\n\n")); got != "message_stop" {
+		t.Errorf("name from spaced JSON type = %q", got)
 	}
 	if got := sseEventName([]byte("event: message_delta\r\ndata: {}\r\n\r\n")); got != "message_delta" {
 		t.Errorf("name with CRLF = %q", got)

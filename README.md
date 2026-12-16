@@ -93,7 +93,8 @@ an answer. Only the prompt cache is cold after a switch.
 | Upstream answer | Effect |
 |---|---|
 | 402, or 429/403/400 mentioning quota/balance/credit | next provider; skip this one for `quota_cooldown` (30m) |
-| 429, 401 after token refresh, 403, 408, 5xx, network/TLS error | next provider; skip for `cooldown` (1m) |
+| 429 rate limit (TPM/RPM) | next provider (`cooldown`, 1m); when it is the last candidate, wait out a shared per-`(provider, model)` backoff gate (single probe on expiry, releasing the provider's concurrency slot while sleeping) for up to `failover.rate_limit_wait` (90s, `0` disables). If it still fails, relay 429 with `X-Should-Retry: true` and `Retry-After` capped to ≤ 60s (default `15`) so clients keep retrying |
+| 401 after token refresh, 403, 408, 5xx, network/TLS error | next provider; skip for `cooldown` (1m) |
 | 404 | next provider, no cooldown (stale model list) |
 | no credential (`auth.cmd` failed, `auth.env` empty) | next provider; this one is tried last for `cooldown`. Not resent and not held as an outage: with no provider left the client gets a retryable `503` carrying the helper's error |
 | other 4xx (bad request, too large) | returned to the client unchanged |
@@ -130,7 +131,7 @@ CLIs don't fail:
 | Keep-warm | providers idle for 30 s get a cheap `GET /v1/models`, so requests reuse a live HTTP/2 connection and never wait for a handshake | `keep_warm: 30s` (0 disables) |
 | Health pings | HTTP/2 connections quiet for 45 s are pinged; no pong in 20 s → dropped before a request lands on them | fixed |
 | Lanes | each provider gets independent connections; a request avoids a lane that has requests in flight but no byte for 5 s, then picks the least busy (chosen when it gets its provider slot, not when it started queueing); quiet traffic stays on lane 0 with the others warm as standbys | `connections: 2` (1–4) |
-| Same-provider retry | no response at all (reset, EOF, dial failure) → resend to the same provider, on another lane, before failing over | `retries: 1` |
+| Same-provider retry | no response at all (reset, EOF, dial failure) → resend to the same provider, on another lane, before failing over. For the last candidate, fast transient gateway errors (`502`/`503`/`504`/`529` under 30 s) are retried the same way; if still failing, `Retry-After` > 60 s is stripped and `X-Should-Retry: true` is set | `retries: 1` |
 | Concurrency limit | at most `max_concurrent` requests in flight per provider (a whole stream holds a slot); the rest queue FIFO in the relay instead of drawing the gateway's 429. A concurrency 429 that still arrives (another client on the same key) is resent to the same provider for up to 60 s, no cooldown, no failover. Models matching `priority_models` are served before others, and `reserved_slots` of the cap are kept for them; another request that has queued 30 s is served in arrival order with them | `providers[].max_concurrent` (e.g. 4), `priority_models`, `reserved_slots` |
 | Outage hold | no provider gives any HTTP answer (network down: DNS/TLS failing everywhere) → the request is held and retried (1 s doubling to 10 s) until the network is back; the client just sees a slow reply | `outage_wait: 3m` (0 = fail fast) |
 | Stale-if-error DNS | resolver fails → the last good answer (≤ 24 h) is used; counted as `stale_dns` in status | — |
@@ -201,11 +202,17 @@ ones), so those requests get slower, not failed. Curing that needs a better
 route; HTTP/3 would help but UDP 443 was blocked on the network
 it was built on.
 
-**Thinking signatures.** Claude rejects a `thinking` block another vendor
-signed (`400 Invalid signature`), e.g. after the history passed through kimi.
-On exactly that error the relay retries the same provider without the foreign
-thinking blocks, then without any; text, tool calls and tool results are kept.
-Requests that are not rejected are never rewritten.
+**Thinking signatures & `tool_choice`.** Claude rejects a `thinking` block
+another vendor signed (`400 Invalid signature` / `thought_signature`), e.g.
+after the history passed through kimi. On that error the relay retries the
+same provider without the foreign thinking blocks, then without any (merging
+adjacent user turns if a thinking-only assistant turn is dropped); text, tool
+calls and tool results are kept. Likewise, when a model rejects forced
+`tool_choice` (`tool` / `any`) with 400, the relay drops `thinking` first if
+it conflicts, or retries with `tool_choice: {"type":"auto"}`. Requests that
+are not rejected are never rewritten. A provider that returns 404 on
+`/v1/messages/count_tokens` is cached for 10 minutes (cleared by
+`llm-relay reset`) and answered locally without taking a concurrency slot.
 
 ## Launch presets
 

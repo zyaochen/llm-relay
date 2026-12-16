@@ -20,6 +20,11 @@ func TestErrorSnippet(t *testing.T) {
 		{`bad key: Bearer abc.DEF-123456 (sk-live_0123456789)`, `bad key: Bearer *** (sk-***)`},
 		{`token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig rejected`, `token eyJ*** rejected`},
 		{`key 0123456789abcdef0123456789abcdef is over quota`, `key *** is over quota`},
+		{`token AAAA+BBBB/CCCC=DDDD-EEEE-FFFF-GGGG rejected`, `token *** rejected`},
+		{`{"code":"ModelAccountTpmRateLimitExceeded","type":"TooManyRequests"}`, `{"code":"ModelAccountTpmRateLimitExceeded","type":"TooManyRequests"}`},
+		{`{"code":"MODEL_ACCOUNT_TPM_RATE_LIMIT_EXCEEDED"}`, `{"code":"MODEL_ACCOUNT_TPM_RATE_LIMIT_EXCEEDED"}`},
+		{`{"type":"https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-502/"}`, `{"type":"https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-502/"}`},
+		{`url https://api.example.com/v1/messages?key=` + `0123-4567-89ab-cdef-0123-4567-89ab-cdef failed`, `url https://api.example.com/v1/messages?key=*** failed`},
 		{`request req_011CSHoEeqs5C35K2UUqR7Fy failed`, `request req_011CSHoEeqs5C35K2UUqR7Fy failed`},
 		{"", ""},
 	} {

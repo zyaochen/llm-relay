@@ -201,3 +201,87 @@ func TestSanitizeOnlyForMessages(t *testing.T) {
 		t.Fatalf("non-Messages endpoints must pass the 400 through untouched: %d calls=%d", status, calls.Load())
 	}
 }
+
+func TestSignatureRejectedVariants(t *testing.T) {
+	for _, msg := range []string{
+		`Invalid Signature in Thinking block`,
+		`invalid thought_signature provided`,
+		`thinking block cannot be modified`,
+		`invalid redacted_thinking block`,
+	} {
+		if !signatureRejected([]byte(msg)) {
+			t.Errorf("signatureRejected(%q) = false, want true", msg)
+		}
+	}
+	if signatureRejected([]byte(`max_tokens must be positive`)) {
+		t.Error("unrelated 400 must not match signatureRejected")
+	}
+}
+
+func TestStripThinkingMergesAdjacentUserTurns(t *testing.T) {
+	in := []byte(`{"model":"m","messages":[` +
+		`{"role":"user","content":"first"},` +
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":"bad"}]},` +
+		`{"role":"user","content":"second"}]}`)
+	out, n, err := stripThinking(in, true)
+	if err != nil || n != 1 {
+		t.Fatalf("stripThinking: n=%d err=%v", n, err)
+	}
+	msgs := decode(t, out)["messages"].([]any)
+	if len(msgs) != 1 {
+		t.Fatalf("dropped thinking-only assistant turn should merge neighbouring user turns, got %d: %s", len(msgs), out)
+	}
+	if got := strings.Join(blockTypes(t, out), ","); got != "user:text,user:text" {
+		t.Errorf("merged user content blocks = %s, want user:text,user:text", got)
+	}
+}
+
+func TestSanitizeToolChoiceDowngradeToAuto(t *testing.T) {
+	var calls atomic.Int32
+	relay := sanitizeRelay(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if strings.Contains(string(body), `"type":"tool"`) || strings.Contains(string(body), `"type":"any"`) {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"type":"error","error":{"type":"invalid_request_error","message":"tool_choice: type \"tool\" and \"any\" are not supported for this model."}}`)
+			return
+		}
+		fmt.Fprintf(w, `{"accepted":true,"body":%s}`, body)
+	}))
+
+	reqBody := []byte(`{"model":"claude-x","tool_choice":{"type":"tool","name":"lookup"},"messages":[{"role":"user","content":"hi"}]}`)
+	status, body := postBody(t, relay.URL+"/v1/messages", reqBody)
+	if status != 200 || calls.Load() != 2 || !strings.Contains(body, `"tool_choice":{"type":"auto"}`) {
+		t.Fatalf("forced tool_choice should be downgraded to auto on 400: status=%d calls=%d body=%s",
+			status, calls.Load(), body)
+	}
+}
+
+func TestSanitizeToolChoiceDropsThinkingBeforeDowngrading(t *testing.T) {
+	var calls atomic.Int32
+	relay := sanitizeRelay(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if strings.Contains(string(body), `"thinking"`) {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"type":"error","error":{"type":"invalid_request_error","message":"Thinking may not be enabled when tool_choice forces tool use."}}`)
+			return
+		}
+		fmt.Fprintf(w, `{"accepted":true,"kept_forced":%t}`, strings.Contains(string(body), `"name":"lookup"`))
+	}))
+
+	reqBody := []byte(`{"model":"claude-x","thinking":{"type":"enabled","budget_tokens":1024},"tool_choice":{"type":"tool","name":"lookup"},"messages":[{"role":"user","content":"hi"}]}`)
+	status, body := postBody(t, relay.URL+"/v1/messages", reqBody)
+	if status != 200 || calls.Load() != 2 || !strings.Contains(body, `"kept_forced":true`) {
+		t.Fatalf("should drop thinking first so forced tool_choice survives: status=%d calls=%d body=%s",
+			status, calls.Load(), body)
+	}
+}

@@ -128,3 +128,46 @@ func (s *Server) discoverOne(st *state, p *provider, ds *discoveryState) {
 		ds.next = time.Now().Add(discoveryInterval)
 	}
 }
+
+// countTokensCacheTTL is how long a provider that returned 404 for
+// /messages/count_tokens is answered locally without taking a slot or hitting
+// the network; a var for tests.
+var countTokensCacheTTL = discoveryInterval
+
+type countTokensCache struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}
+
+func (c *countTokensCache) unsupported(provider string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	exp, ok := c.until[provider]
+	if !ok {
+		return false
+	}
+	if time.Now().Before(exp) {
+		return true
+	}
+	delete(c.until, provider)
+	return false
+}
+
+func (c *countTokensCache) mark(provider string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.until == nil {
+		c.until = make(map[string]time.Time)
+	}
+	c.until[provider] = time.Now().Add(countTokensCacheTTL)
+}
+
+func (c *countTokensCache) reset(provider string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if provider == "" {
+		clear(c.until)
+		return
+	}
+	delete(c.until, provider)
+}

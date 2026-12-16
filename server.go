@@ -41,16 +41,18 @@ type state struct {
 }
 
 type Server struct {
-	configPath string
-	log        *slog.Logger
-	lanes      *lanePool
-	st         atomic.Pointer[state]
-	health     *Health // outlives config reloads on purpose
-	dialer     *HedgedDialer
-	activity   activity
-	active     atomic.Int32 // client requests being proxied right now
-	limits     limiters     // per-provider concurrency, outlives reloads
-	discovery  discoveries  // per-provider model polling pace, outlives reloads
+	configPath    string
+	log           *slog.Logger
+	lanes         *lanePool
+	st            atomic.Pointer[state]
+	health        *Health // outlives config reloads on purpose
+	dialer        *HedgedDialer
+	activity      activity
+	active        atomic.Int32     // client requests being proxied right now
+	limits        limiters         // per-provider concurrency, outlives reloads
+	rates         rateGates        // per-(provider,model) rate-limit pacing, outlives reloads
+	noCountTokens countTokensCache // providers known to 404 /messages/count_tokens, outlives reloads
+	discovery     discoveries      // per-provider model polling pace, outlives reloads
 	// Network view for status: when an upstream last answered, and since when
 	// no provider has been reachable at all (0 = not in an outage).
 	lastUpstreamOK atomic.Int64

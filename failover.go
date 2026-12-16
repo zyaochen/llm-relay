@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -15,17 +16,18 @@ type failKind int
 const (
 	failNone        failKind = iota // a real answer (or a client error): return it
 	failSkip                        // provider lacks the model: try next, no cooldown
-	failTransient                   // rate limit, 5xx, network: short cooldown
+	failTransient                   // 5xx, network, other retryable: short cooldown
+	failRateLimit                   // 429 rate limit (TPM/RPM): failover, else wait out
 	failQuota                       // out of quota/credit: long cooldown
 	failConcurrency                 // too many requests in flight on this key: wait and resend, no cooldown
 )
 
 func (k failKind) String() string {
-	return [...]string{"none", "not_found", "transient", "quota", "concurrency"}[k]
+	return [...]string{"none", "not_found", "transient", "rate_limit", "quota", "concurrency"}[k]
 }
 
 // quotaRe spots "no money left" wording. "exceeded" alone is deliberately
-// absent: "rate limit exceeded" is transient, not quota.
+// absent: "rate limit exceeded" is a rate limit, not quota.
 var quotaRe = regexp.MustCompile(`(?i)quota|insufficient|balance|credit|billing|payment|余额|额度`)
 
 // concurrencyRe spots "too many requests in flight" (e.g. "最多同时 4 个请求" /
@@ -49,6 +51,9 @@ func classify(status int, body []byte) failKind {
 		if status == http.StatusBadRequest {
 			return failNone
 		}
+		if status == http.StatusTooManyRequests {
+			return failRateLimit
+		}
 		return failTransient
 	case status == http.StatusUnauthorized: // already retried with a fresh token
 		return failTransient
@@ -62,17 +67,75 @@ func classify(status int, body []byte) failKind {
 
 // retryAfter parses Retry-After as seconds or an HTTP date.
 func retryAfter(h http.Header, now time.Time) time.Duration {
-	v := h.Get("Retry-After")
+	v := strings.TrimSpace(h.Get("Retry-After"))
 	if v == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
+	if secs, err := strconv.ParseFloat(v, 64); err == nil && secs > 0 {
+		return time.Duration(secs * float64(time.Second))
 	}
 	if t, err := http.ParseTime(v); err == nil && t.After(now) {
 		return t.Sub(now)
 	}
 	return 0
+}
+
+var rateLimitResetHeaders = []string{
+	"Anthropic-Ratelimit-Tokens-Reset",
+	"Anthropic-Ratelimit-Requests-Reset",
+	"X-Ratelimit-Reset-Tokens",
+	"X-Ratelimit-Reset-Requests",
+	"X-Ratelimit-Reset",
+}
+
+// rateLimitReset returns how long upstream headers ask to wait before retrying,
+// checking Retry-After and common Anthropic/OpenAI reset headers.
+func rateLimitReset(h http.Header, now time.Time) time.Duration {
+	best := retryAfter(h, now)
+	for _, k := range rateLimitResetHeaders {
+		if d := parseResetValue(h.Get(k), now); d > best {
+			best = d
+		}
+	}
+	return best
+}
+
+func parseResetValue(v string, now time.Time) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if t, err := time.Parse(time.RFC3339Nano, v); err == nil && t.After(now) {
+		return t.Sub(now)
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return d
+	}
+	if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+		if f >= 1e9 { // Unix timestamp in seconds
+			if t := time.Unix(int64(f), 0); t.After(now) {
+				return t.Sub(now)
+			}
+			return 0
+		}
+		return time.Duration(f * float64(time.Second))
+	}
+	return 0
+}
+
+// rateLimitHeaderSummary formats whichever rate-limit wait headers the upstream
+// sent, for the log. Empty when none were present.
+func rateLimitHeaderSummary(h http.Header) string {
+	var parts []string
+	if v := strings.TrimSpace(h.Get("Retry-After")); v != "" {
+		parts = append(parts, "Retry-After="+v)
+	}
+	for _, k := range rateLimitResetHeaders {
+		if v := strings.TrimSpace(h.Get(k)); v != "" {
+			parts = append(parts, strings.ToLower(k)+"="+v)
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 // Cooldown is one provider being skipped for one model.

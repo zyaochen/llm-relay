@@ -33,8 +33,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"cooldowns": s.health.Active(),
 		})
 	case r.Method == http.MethodPost && r.URL.Path == "/relay/reset":
-		n := s.health.Reset(r.URL.Query().Get("provider"))
-		s.log.Info("cooldowns reset", "provider", r.URL.Query().Get("provider"), "cleared", n)
+		provider := r.URL.Query().Get("provider")
+		n := s.health.Reset(provider)
+		s.rates.reset(provider)
+		s.noCountTokens.reset(provider)
+		s.log.Info("cooldowns reset", "provider", provider, "cleared", n)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cleared": n})
 	case r.Method == http.MethodPost && r.URL.Path == "/relay/reload":
 		if err := s.Reload(); err != nil {

@@ -15,8 +15,13 @@ import (
 
 func fastRetries(t *testing.T) {
 	orig := retryBackoff
+	origGW := gatewayRetryBackoff
 	retryBackoff = func(int) time.Duration { return time.Millisecond }
-	t.Cleanup(func() { retryBackoff = orig })
+	gatewayRetryBackoff = func(int) time.Duration { return time.Millisecond }
+	t.Cleanup(func() {
+		retryBackoff = orig
+		gatewayRetryBackoff = origGW
+	})
 }
 
 func singleProviderRelay(t *testing.T, baseURL, network string) *httptest.Server {
@@ -188,5 +193,170 @@ func TestEmptyBodyIsNotAnError(t *testing.T) {
 	relay := singleProviderRelay(t, up.URL, "{keep_warm: 0s}")
 	if status, body := postBody(t, relay.URL+"/v1/messages", []byte(`{"model":"m"}`)); status != 200 || body != "" {
 		t.Fatalf("empty 200 must pass through: %d %q", status, body)
+	}
+}
+
+func TestTransientGatewayStatusRetriedOnOtherLane(t *testing.T) {
+	fastRetries(t)
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			fmt.Fprint(w, `502 Bad Gateway`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer up.Close()
+
+	relay := singleProviderRelay(t, up.URL, "{connections: 2, retries: 1, keep_warm: 0s}")
+	resp, err := http.Post(relay.URL+"/v1/messages", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 || string(body) != `{"ok":true}` || calls.Load() != 2 {
+		t.Fatalf("transient 502 should be retried once on another lane: %d %q calls=%d", resp.StatusCode, body, calls.Load())
+	}
+	if resp.Header.Get("X-Relay-Lane") != "1" {
+		t.Errorf("retry should pick the other lane, got %s", resp.Header.Get("X-Relay-Lane"))
+	}
+}
+
+func TestTransientGatewaySlowFailureNotRetried(t *testing.T) {
+	fastRetries(t)
+	origCutoff := gatewayRetrySlowCutoff
+	gatewayRetrySlowCutoff = 30 * time.Millisecond
+	t.Cleanup(func() { gatewayRetrySlowCutoff = origCutoff })
+
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		time.Sleep(50 * time.Millisecond)
+		w.WriteHeader(http.StatusBadGateway)
+		fmt.Fprint(w, `slow 502`)
+	}))
+	defer up.Close()
+
+	relay := singleProviderRelay(t, up.URL, "{retries: 2, keep_warm: 0s}")
+	status, body := postBody(t, relay.URL+"/v1/messages", []byte(`{"model":"m"}`))
+	if status != 502 || body != "slow 502" || calls.Load() != 1 {
+		t.Fatalf("slow 502 must not be retried: status=%d body=%q calls=%d", status, body, calls.Load())
+	}
+}
+
+func TestTransientGatewayStripsLongRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name, upRA, wantRA string
+		status             int
+	}{
+		{"529-long-ra-stripped", "120", "", statusOverloaded},
+		{"503-short-ra-kept", "10", "10", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Retry-After", tc.upRA)
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, `{"error":"overloaded"}`)
+			}))
+			defer up.Close()
+
+			relay := singleProviderRelay(t, up.URL, "{retries: 0, keep_warm: 0s}")
+			resp, err := http.Post(relay.URL+"/v1/messages", "application/json", strings.NewReader(`{"model":"m"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.status || resp.Header.Get("Retry-After") != tc.wantRA ||
+				resp.Header.Get("X-Should-Retry") != "true" {
+				t.Fatalf("got status=%d Retry-After=%q X-Should-Retry=%q, want %d %q true",
+					resp.StatusCode, resp.Header.Get("Retry-After"), resp.Header.Get("X-Should-Retry"),
+					tc.status, tc.wantRA)
+			}
+		})
+	}
+}
+
+func TestTransientGatewayFailsOverBeforeRetrying(t *testing.T) {
+	fastRetries(t)
+	var aCalls, bCalls atomic.Int32
+	upA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aCalls.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+		fmt.Fprint(w, `502`)
+	}))
+	defer upA.Close()
+	upB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bCalls.Add(1)
+		fmt.Fprint(w, `{"from":"b"}`)
+	}))
+	defer upB.Close()
+
+	_, relay, _ := rateLimitRelay(t, fmt.Sprintf(`
+providers:
+  - {name: a, base_url: %s, auth: {env: RELAY_TOKEN}, discover: false, models: [m]}
+  - {name: b, base_url: %s, auth: {env: RELAY_TOKEN}, discover: false, models: [m]}
+network: {retries: 2, keep_warm: 0s}
+`, upA.URL, upB.URL))
+
+	status, body := postBody(t, relay.URL+"/v1/messages", []byte(`{"model":"m"}`))
+	if status != 200 || body != `{"from":"b"}` || aCalls.Load() != 1 || bCalls.Load() != 1 {
+		t.Fatalf("multi-provider 502 should fail over immediately without retrying a: %d %s a=%d b=%d",
+			status, body, aCalls.Load(), bCalls.Load())
+	}
+}
+
+func TestCountTokens404IsCachedAndResettable(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"error":"not found"}`)
+	}))
+	defer up.Close()
+
+	_, relay, _ := rateLimitRelay(t, fmt.Sprintf(`
+providers: [{name: a, base_url: %s, auth: {env: RELAY_TOKEN}, discover: false, models: [m]}]
+network: {retries: 0, keep_warm: 0s}
+`, up.URL))
+
+	resp1, err := http.Post(relay.URL+"/v1/messages/count_tokens", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != 404 || calls.Load() != 1 || resp1.Header.Get("X-Relay-Cached") != "" {
+		t.Fatalf("first call must hit upstream: status=%d calls=%d cached=%q",
+			resp1.StatusCode, calls.Load(), resp1.Header.Get("X-Relay-Cached"))
+	}
+
+	resp2, err := http.Post(relay.URL+"/v1/messages/count_tokens", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != 404 || calls.Load() != 1 || resp2.Header.Get("X-Relay-Cached") != "count_tokens-404" {
+		t.Fatalf("second call should be answered from cache without hitting upstream: status=%d calls=%d cached=%q",
+			resp2.StatusCode, calls.Load(), resp2.Header.Get("X-Relay-Cached"))
+	}
+
+	// /relay/reset clears the count_tokens 404 cache.
+	resetResp, err := http.Post(relay.URL+"/relay/reset?provider=a", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetResp.Body.Close()
+
+	resp3, err := http.Post(relay.URL+"/v1/messages/count_tokens", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode != 404 || calls.Load() != 2 {
+		t.Fatalf("after reset, count_tokens should probe upstream again: status=%d calls=%d", resp3.StatusCode, calls.Load())
 	}
 }

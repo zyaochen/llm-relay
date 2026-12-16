@@ -22,7 +22,30 @@ const (
 	// statusOriginTimeout is Cloudflare's 524: the gateway's origin sent no
 	// response headers within 120s.
 	statusOriginTimeout = 524
+	// statusOverloaded is Anthropic's 529 overloaded status.
+	statusOverloaded = 529
+
+	// clientMaxRetryAfter is Claude Code's Retry-After cutoff: anything above
+	// 60s becomes a final error (tengu_api_retry_after_too_long).
+	clientMaxRetryAfter = 60 * time.Second
+	// rateLimitClientRetryAfter nudges a client handing off after the relay's
+	// own wait so it does not burn its early retries in a 1-5s burst.
+	rateLimitClientRetryAfter = "15"
+	// maxGatewayRetryAfter caps how long a same-provider transient 5xx retry
+	// will sleep for an upstream Retry-After; longer waits hand back to the client.
+	maxGatewayRetryAfter = 10 * time.Second
 )
+
+func isTransientGatewayStatus(code int) bool {
+	return code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout ||
+		code == statusOverloaded
+}
+
+func isCountTokensPath(p string) bool {
+	return strings.HasSuffix(p, "/messages/count_tokens")
+}
 
 var hopHeaders = []string{
 	"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
@@ -46,6 +69,25 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, st *state) {
 	}
 	model := NormalizeModel(reqModel)
 	r = r.WithContext(withRequestModel(r.Context(), model))
+	if isCountTokensPath(r.URL.Path) {
+		var eligible []string
+		for _, c := range candidates {
+			if !s.noCountTokens.unsupported(c) {
+				eligible = append(eligible, c)
+			}
+		}
+		if len(eligible) == 0 {
+			s.log.Debug("count_tokens unsupported (cached)", "provider", candidates[0], "model", reqModel)
+			w.Header().Set("X-Relay-Provider", candidates[0])
+			w.Header().Set("X-Relay-Cached", "count_tokens-404")
+			writeJSON(w, http.StatusNotFound, map[string]any{
+				"type":  "error",
+				"error": map[string]string{"type": "not_found_error", "message": "relay: provider does not support count_tokens"},
+			})
+			return
+		}
+		candidates = eligible
+	}
 
 	// Each pass tries every candidate once. If none gave any HTTP answer the
 	// network is down (seen: 30 min with DNS failing for internal and external
@@ -131,13 +173,16 @@ var outageBackoff = func(n int) time.Duration {
 
 // outcome is what one pass over the candidates came to.
 type outcome struct {
-	resp     *http.Response // the answer to relay (possibly a final error answer); nil when none is left
-	name     string         // the provider that gave resp
-	trail    []string       // providers that failed before it, each with its reason
-	answered bool           // some provider gave an HTTP response
-	offline  bool           // some provider could not be reached at all
-	credErr  error          // some provider's credential could not be obtained
-	errBody  string         // what an error answer in resp says, condensed for the log
+	resp       *http.Response // the answer to relay (possibly a final error answer); nil when none is left
+	name       string         // the provider that gave resp
+	trail      []string       // providers that failed before it, each with its reason
+	answered   bool           // some provider gave an HTTP response
+	offline    bool           // some provider could not be reached at all
+	credErr    error          // some provider's credential could not be obtained
+	errBody    string         // what an error answer in resp says, condensed for the log
+	failKind   failKind       // classification of resp, if it is an error answer
+	rateLimit  string         // rate-limit headers from a 429 resp, for the log
+	rateWaited time.Duration  // time spent waiting at the rate-limit gate
 }
 
 // unansweredMessage says why no provider answered.
@@ -155,9 +200,12 @@ func (s *Server) pass(r *http.Request, st *state, reqModel, model string, candid
 	order := s.health.Order(model, candidates)
 	for i, name := range order {
 		last := i == len(order)-1
-		resp, err := s.attemptRetrying(r, st, st.providers[name], body)
-		if err == nil {
-			resp, err = s.waitOutConcurrency(r, st, name, body, resp)
+		var resp *http.Response
+		var err error
+		if last {
+			resp, out.rateWaited, err = s.sendRateLimited(r, st, name, reqModel, model, body)
+		} else {
+			resp, err = s.sendOne(r, st, name, body, false)
 		}
 		var cerr credentialError
 		switch {
@@ -181,9 +229,18 @@ func (s *Server) pass(r *http.Request, st *state, reqModel, model string, candid
 		}
 
 		out.answered = true
+		// Only the last candidate confirms "no provider supports count_tokens":
+		// a 404 from an earlier failover target may be legitimate miss → keep it
+		// in the failover pool instead of poisoning the cache.
+		if resp.StatusCode == http.StatusNotFound && isCountTokensPath(r.URL.Path) && last {
+			s.noCountTokens.mark(name)
+		}
 		kind := failNone
-		var said string
+		var said, rl string
 		if resp.StatusCode >= 400 {
+			if resp.StatusCode == http.StatusTooManyRequests {
+				rl = rateLimitHeaderSummary(resp.Header)
+			}
 			if peek, perr := peekBody(resp); perr != nil {
 				kind = failTransient // body unreadable: treat like a dropped connection
 			} else {
@@ -198,16 +255,130 @@ func (s *Server) pass(r *http.Request, st *state, reqModel, model string, candid
 			s.cool(st, name, model, kind, resp)
 			out.trail = append(out.trail, fmt.Sprintf("%s(%d %s)", name, resp.StatusCode, kind))
 			if !last {
-				s.log.Warn("failover", "model", reqModel, "from", name, "to", order[i+1],
-					"status", resp.StatusCode, "reason", kind, "error", said)
+				attrs := []any{"model", reqModel, "from", name, "to", order[i+1],
+					"status", resp.StatusCode, "reason", kind, "error", said}
+				if rl != "" {
+					attrs = append(attrs, "ratelimit", rl)
+				}
+				s.log.Warn("failover", attrs...)
 				resp.Body.Close()
 				continue
 			}
 		}
-		out.resp, out.name, out.errBody = resp, name, said
+		out.resp, out.name, out.errBody, out.failKind, out.rateLimit = resp, name, said, kind, rl
 		return out
 	}
 	return out
+}
+
+func (s *Server) sendOne(r *http.Request, st *state, name string, body []byte, retryGateway bool) (*http.Response, error) {
+	resp, err := s.attemptRetrying(r, st, st.providers[name], body, retryGateway)
+	if err == nil {
+		resp, err = s.waitOutConcurrency(r, st, name, body, resp)
+	}
+	return resp, err
+}
+
+// sendRateLimited sends to the last candidate and, if it answers with a
+// rate-limit 429 (such as TPM/RPM exceeded), waits out the shared (provider,
+// model) gate up to failover.rate_limit_wait before relaying the 429. Waiting
+// closes the previous body first so the provider's concurrency slot is freed
+// for other models on the same gateway.
+func (s *Server) sendRateLimited(r *http.Request, st *state, name, reqModel, model string,
+	body []byte) (*http.Response, time.Duration, error) {
+	budget := *st.cfg.Failover.RateLimitWait
+	if budget <= 0 {
+		resp, err := s.sendOne(r, st, name, body, true)
+		return resp, 0, err
+	}
+	gate := s.rates.get(name, model)
+	deadline := time.Now().Add(budget)
+	var waited time.Duration
+	var cached *http.Response
+	logged := false
+
+	for n := 0; ; n++ {
+		releaseProbe, w, err := gate.wait(r.Context(), deadline)
+		waited += w
+		if err != nil {
+			if errors.Is(err, errRateWaitBudget) && cached != nil {
+				return cached, waited, nil
+			}
+			if !errors.Is(err, errRateWaitBudget) {
+				return nil, waited, err
+			}
+			// Never tried yet and the gate's backoff exceeds our budget: try once
+			// rather than returning nothing.
+			releaseProbe = func() {}
+		}
+
+		sentAt := time.Now()
+		resp, err := s.sendOne(r, st, name, body, true)
+		if err != nil {
+			releaseProbe()
+			return nil, waited, err
+		}
+		if resp.StatusCode != http.StatusTooManyRequests {
+			gate.clear()
+			releaseProbe()
+			if n > 0 {
+				s.log.Info("rate limit cleared; request succeeded", "provider", name, "model", reqModel,
+					"retries", n, "waited", waited.Round(time.Millisecond))
+			}
+			return resp, waited, nil
+		}
+
+		peek, perr := peekBody(resp)
+		if perr != nil || classify(resp.StatusCode, peek) != failRateLimit {
+			releaseProbe()
+			return resp, waited, nil
+		}
+
+		nextUntil := gate.record(sentAt, rateLimitReset(resp.Header, time.Now()))
+		releaseProbe()
+
+		left := time.Until(deadline)
+		if left <= 0 || time.Until(nextUntil) > left {
+			return resp, waited, nil
+		}
+		if !logged {
+			logged = true
+			s.logRateLimitWait(name, reqModel, budget, time.Until(nextUntil), resp, peek)
+		}
+		cached = snapshotResponse(resp, peek)
+		resp.Body.Close()
+	}
+}
+
+func (s *Server) logRateLimitWait(name, reqModel string, budget, nextIn time.Duration, resp *http.Response, peek []byte) {
+	attrs := []any{"provider", name, "model", reqModel, "max", budget, "next_in", nextIn.Round(time.Millisecond)}
+	if rl := rateLimitHeaderSummary(resp.Header); rl != "" {
+		attrs = append(attrs, "ratelimit", rl)
+	}
+	if said := errorSnippet(resp, peek); said != "" {
+		attrs = append(attrs, "error", said)
+	}
+	s.log.Info("provider rate-limited; waiting to retry", attrs...)
+}
+
+// snapshotResponse clones a 429 response with its peeked body so the real body
+// (and its provider concurrency slot) can be closed before sleeping. The copy
+// carries Header and Trailer only; a 429 error answer never has a stream or
+// Request body to preserve, so those fields are left nil.
+func snapshotResponse(resp *http.Response, peek []byte) *http.Response {
+	hdr := resp.Header.Clone()
+	hdr.Del("Content-Length")
+	cp := append([]byte(nil), peek...)
+	return &http.Response{
+		Status:     resp.Status,
+		StatusCode: resp.StatusCode,
+		Proto:      resp.Proto,
+		ProtoMajor: resp.ProtoMajor,
+		ProtoMinor: resp.ProtoMinor,
+		Header:     hdr,
+		Trailer:    resp.Trailer.Clone(),
+		Body:       io.NopCloser(bytes.NewReader(cp)),
+	}
 }
 
 // concurrencyRetryFor bounds resending on a concurrency 429; concurrencyBackoff
@@ -241,7 +412,7 @@ func (s *Server) waitOutConcurrency(r *http.Request, st *state, name string, bod
 			return nil, r.Context().Err()
 		}
 		var aerr error
-		if resp, aerr = s.attemptRetrying(r, st, st.providers[name], body); aerr != nil {
+		if resp, aerr = s.attemptRetrying(r, st, st.providers[name], body, false); aerr != nil {
 			return nil, aerr
 		}
 	}
@@ -255,20 +426,39 @@ type readCloser struct {
 
 const errorSnippetLen = 300
 
-// secretLike matches what could be a credential echoed back in an error body:
-// a bearer token, an sk- style API key, a JWT, or any long opaque string.
-var secretLike = regexp.MustCompile(`(?i)(bearer\s+|sk-|eyJ)[A-Za-z0-9._~+/=-]{8,}|[A-Za-z0-9_+/=-]{32,}`)
+// secretPrefix matches credentials with an obvious prefix (bearer token, sk-
+// API key, JWT). urlOrOpaque skips plain HTTP(S) URL paths (stopping at ?/#)
+// so documentation links in error bodies survive, while still masking 32+ char
+// token-like runs (excluding pure letter/underscore error codes such as
+// "ModelAccountTpmRateLimitExceeded").
+var (
+	secretPrefix = regexp.MustCompile(`(?i)(bearer\s+|sk-|eyJ)[A-Za-z0-9._~+/=-]{8,}`)
+	urlOrOpaque  = regexp.MustCompile("https?://[^\\s\"'<>?#,;)]+|[A-Za-z0-9_+/=-]{32,}")
+)
 
-// errorSnippet condenses an upstream error body for the log: one line, capped
-// at errorSnippetLen bytes, anything shaped like a credential masked. Without
-// it a 4xx/5xx is logged as a bare status, and why the gateway refused is
-// gone once the client has dropped the response. Compressed bodies are skipped.
-func errorSnippet(resp *http.Response, peek []byte) string {
-	if resp.Header.Get("Content-Encoding") != "" {
-		return ""
-	}
+func maskSecrets(s string) string {
+	s = secretPrefix.ReplaceAllString(s, "${1}***")
+	return urlOrOpaque.ReplaceAllStringFunc(s, func(tok string) string {
+		if strings.HasPrefix(tok, "http://") || strings.HasPrefix(tok, "https://") {
+			return tok
+		}
+		if i := strings.IndexByte(tok, '='); i > 0 && len(tok)-i-1 >= 32 {
+			val := tok[i+1:]
+			if strings.ContainsAny(val, "0123456789+/=-") {
+				return tok[:i+1] + "***"
+			}
+			return tok
+		}
+		if strings.ContainsAny(tok, "0123456789+/=-") {
+			return "***"
+		}
+		return tok
+	})
+}
+
+func condenseErrorText(peek []byte) string {
 	s := strings.Join(strings.Fields(strings.ToValidUTF8(string(peek), "?")), " ")
-	s = secretLike.ReplaceAllString(s, "${1}***")
+	s = maskSecrets(s)
 	if len(s) <= errorSnippetLen {
 		return s
 	}
@@ -279,31 +469,51 @@ func errorSnippet(resp *http.Response, peek []byte) string {
 	return s[:cut] + "..."
 }
 
+// errorSnippet condenses an upstream error body for the log: one line, capped
+// at errorSnippetLen bytes, anything shaped like a credential masked. Without
+// it a 4xx/5xx is logged as a bare status, and why the gateway refused is
+// gone once the client has dropped the response. Compressed bodies are skipped.
+func errorSnippet(resp *http.Response, peek []byte) string {
+	if resp.Header.Get("Content-Encoding") != "" {
+		return ""
+	}
+	return condenseErrorText(peek)
+}
+
 func (s *Server) cool(st *state, provider, model string, kind failKind, resp *http.Response) {
 	var d time.Duration
 	switch kind {
 	case failQuota:
 		d = st.cfg.Failover.QuotaCooldown
-	case failTransient:
+	case failTransient, failRateLimit:
 		d = st.cfg.Failover.Cooldown
 	default:
 		return
 	}
-	if ra := retryAfter(resp.Header, time.Now()); ra > d {
+	if ra := rateLimitReset(resp.Header, time.Now()); ra > d {
 		d = ra
 	}
 	s.health.Mark(provider, model, d, fmt.Sprintf("%s (HTTP %d)", kind, resp.StatusCode))
 }
 
-// retryBackoff is the pause before the n-th same-provider retry; a var for tests.
-var retryBackoff = func(n int) time.Duration { return time.Duration(n) * 300 * time.Millisecond }
+// retryBackoff is the pause before the n-th same-provider connection retry;
+// gatewayRetryBackoff paces same-provider retries on transient 502/503/504/529.
+// Vars for tests.
+var (
+	retryBackoff        = func(n int) time.Duration { return time.Duration(n) * 300 * time.Millisecond }
+	gatewayRetryBackoff = func(n int) time.Duration {
+		return min(time.Second<<min(n, 2), 4*time.Second)
+	}
+	gatewayRetrySlowCutoff = 30 * time.Second
+)
 
 // attemptRetrying retries the same provider on connection-level errors (no
 // response at all) before the caller fails over, on a different lane when
-// there is one. The body is buffered, so the resend is exact; LLM calls are
-// stateless, so the worst case is paying twice for a request whose answer was
-// lost.
-func (s *Server) attemptRetrying(r *http.Request, st *state, p *provider, body []byte) (*http.Response, error) {
+// there is one. When retryGateway is set (the last candidate), fast transient
+// gateway answers (502/503/504/529) are retried the same way so a Cloudflare
+// blip or Envoy upstream reset does not leak to the client.
+func (s *Server) attemptRetrying(r *http.Request, st *state, p *provider, body []byte,
+	retryGateway bool) (*http.Response, error) {
 	retries := *st.cfg.Network.Retries
 	var used, failed *lane
 	pick := func() *lane {
@@ -312,19 +522,43 @@ func (s *Server) attemptRetrying(r *http.Request, st *state, p *provider, body [
 	}
 	for n := 0; ; n++ {
 		used = nil
+		started := time.Now()
 		resp, err := s.attempt(r, pick, p, body)
 		var cerr credentialError
-		if err == nil || n >= retries || r.Context().Err() != nil || errors.As(err, &cerr) {
+		if n >= retries || r.Context().Err() != nil || errors.As(err, &cerr) {
 			return resp, err
 		}
-		attrs := []any{"provider", p.cfg.Name, "retry", n + 1, "of", retries, "err", err}
-		if used != nil { // nil: the request failed before it was put on a lane
-			failed = used
-			attrs = append(attrs, "lane", failed.id)
+		var wait time.Duration
+		switch {
+		case err != nil:
+			wait = retryBackoff(n + 1)
+			attrs := []any{"provider", p.cfg.Name, "retry", n + 1, "of", retries, "err", err}
+			if used != nil { // nil: the request failed before it was put on a lane
+				failed = used
+				attrs = append(attrs, "lane", failed.id)
+			}
+			s.log.Warn("connection error; retrying same provider", attrs...)
+		case retryGateway && isTransientGatewayStatus(resp.StatusCode) && time.Since(started) < gatewayRetrySlowCutoff:
+			ra := retryAfter(resp.Header, time.Now())
+			if ra > maxGatewayRetryAfter {
+				return resp, nil
+			}
+			wait = gatewayRetryBackoff(n)
+			if ra > 0 {
+				wait = ra
+			}
+			attrs := []any{"provider", p.cfg.Name, "status", resp.StatusCode, "retry", n + 1, "of", retries}
+			if used != nil {
+				failed = used
+				attrs = append(attrs, "lane", failed.id)
+			}
+			s.log.Warn("transient upstream status; retrying same provider", attrs...)
+			resp.Body.Close() // release the provider slot while waiting
+		default:
+			return resp, nil
 		}
-		s.log.Warn("connection error; retrying same provider", attrs...)
 		select {
-		case <-time.After(retryBackoff(n + 1)):
+		case <-time.After(wait):
 		case <-r.Context().Done():
 			return nil, r.Context().Err()
 		}
@@ -393,7 +627,7 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, st *state, out ou
 	resp, name, trail := out.resp, out.name, out.trail
 	defer resp.Body.Close()
 	messages := isMessagesStream(r, resp)
-	writeRelayHeaders(w, resp, name, trail, messages)
+	writeRelayHeaders(w, resp, name, trail, messages, out.failKind)
 
 	coolOnce := false
 	cool := func() {
@@ -408,6 +642,12 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, st *state, out ou
 		"status", resp.StatusCode}
 	if len(trail) > 0 {
 		attrs = append(attrs, "failover", strings.Join(trail, " > "))
+	}
+	if out.rateWaited > 0 {
+		attrs = append(attrs, "rate_waited", out.rateWaited.Round(time.Millisecond))
+	}
+	if out.rateLimit != "" {
+		attrs = append(attrs, "ratelimit", out.rateLimit)
 	}
 	if out.errBody != "" {
 		attrs = append(attrs, "error", out.errBody)
@@ -441,17 +681,30 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, st *state, out ou
 }
 
 // writeRelayHeaders sends the upstream's status and headers plus the relay's own.
-func writeRelayHeaders(w http.ResponseWriter, resp *http.Response, name string, trail []string, messages bool) {
+func writeRelayHeaders(w http.ResponseWriter, resp *http.Response, name string, trail []string, messages bool, kind failKind) {
 	copyHeaders(w.Header(), resp.Header)
 	if messages {
 		w.Header().Del("Content-Length") // the relay may reorder or drop events
 	}
-	if resp.StatusCode == statusOriginTimeout {
-		// Cloudflare's 524 carries "Retry-After: 120", and Claude Code gives up
-		// on any Retry-After above 60s (tengu_api_retry_after_too_long), so a
-		// slow origin became a final error. A fresh request is the right answer.
-		w.Header().Del("Retry-After")
+	switch {
+	case resp.StatusCode == statusOriginTimeout || isTransientGatewayStatus(resp.StatusCode):
+		// Cloudflare's 524 (and some 502/503/529s) carry a Retry-After above
+		// Claude Code's 60s cutoff (tengu_api_retry_after_too_long), turning a
+		// transient failure into a final error. Strip long Retry-Afters and
+		// mark the answer retryable.
+		if resp.StatusCode == statusOriginTimeout || retryAfter(resp.Header, time.Now()) > clientMaxRetryAfter {
+			w.Header().Del("Retry-After")
+		}
 		w.Header().Set("X-Should-Retry", "true")
+	case kind == failRateLimit:
+		// Ensure a relayed rate-limit 429 stays retryable by the client and
+		// never carries a Retry-After above Claude Code's 60s cutoff (or none
+		// at all, which wastes early retries in a 1-5s burst). Quota 429s are
+		// left untouched.
+		w.Header().Set("X-Should-Retry", "true")
+		if ra := retryAfter(resp.Header, time.Now()); ra == 0 || ra > clientMaxRetryAfter {
+			w.Header().Set("Retry-After", rateLimitClientRetryAfter)
+		}
 	}
 	w.Header().Set("X-Relay-Provider", name)
 	if len(trail) > 0 {
